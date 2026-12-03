@@ -49,7 +49,11 @@ FROM ${RUNTIME_IMAGE} as runtime-base
 
 FROM ${RUNTIME_TOOLS_IMAGE} as runtime-rootfs
 COPY --from=runtime-base / /mnt/rootfs
-RUN dnf install -y --installroot /mnt/rootfs \
+# With --installroot, dnf reads repository files from the installroot first, and UBI micro ships
+# its own ubi.repo. Point reposdir at the tools stage's /etc/yum.repos.d (a command-line reposdir is
+# relative to the host, not the installroot), so that hermetic builds use the prefetched
+# repositories mounted there instead of trying to reach the UBI CDN.
+RUN dnf install -y --installroot /mnt/rootfs --setopt reposdir=/etc/yum.repos.d \
         --setopt install_weak_deps=False --setopt tsflags=nodocs \
         gpgme gnupg2 ca-certificates openssl-libs && \
     dnf --installroot /mnt/rootfs clean all && \
