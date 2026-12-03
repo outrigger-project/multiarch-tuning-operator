@@ -91,7 +91,8 @@ GOLINT_VERSION = v2.12.2
 
 BUILD_IMAGE ?= registry.access.redhat.com/ubi9/go-toolset:1.26
 # RUNTIME_IMAGE is the base of the runtime image (no package manager). The runtime packages are installed
-# into it by dnf running in RUNTIME_TOOLS_IMAGE, which is not shipped.
+# into it by dnf running in RUNTIME_TOOLS_IMAGE, from RUNTIME_TOOLS_IMAGE's repositories; the tools image is
+# not shipped, but it must match RUNTIME_IMAGE's distribution.
 RUNTIME_IMAGE ?= registry.access.redhat.com/ubi9/ubi-micro:latest
 RUNTIME_TOOLS_IMAGE ?= registry.access.redhat.com/ubi9/ubi:latest
 
@@ -232,7 +233,7 @@ docker-push: ## Push docker image with the manager.
 
 .PHONY: verify-runtime-image
 verify-runtime-image: ## Check that the image in IMG has what the binaries need at runtime and no package manager.
-	ENGINE=$(ENGINE) ./hack/verify-runtime-image.sh ${IMG}
+	ENGINE=$(ENGINE) RUNTIME_TOOLS_IMAGE=$(RUNTIME_TOOLS_IMAGE) ./hack/verify-runtime-image.sh ${IMG}
 
 .PHONY: build-installer
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment.
