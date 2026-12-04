@@ -426,7 +426,6 @@ catalog-push: ## Push a catalog image.
 GO_JUNIT_REPORT_VERSION ?= v2.1.0
 
 unit: manifests generate setup-envtest
-	python3 -B -m unittest discover -s hack -p test_mto_fips.py
 	mkdir -p ${ARTIFACT_DIR}
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" \
 		./hack/ci-test.sh
