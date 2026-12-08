@@ -170,14 +170,37 @@ func resolveReportPath(root, reportPath string) (string, error) {
 		reportPath = filepath.Join(root, reportPath)
 	}
 	reportPath = filepath.Clean(reportPath)
-	if !strings.HasPrefix(reportPath, root+string(filepath.Separator)) {
-		return "", fmt.Errorf(
-			"report path %q must stay within the repository root %q",
-			reportPath,
-			root,
-		)
+	invalidPath := func() (string, error) {
+		return "", fmt.Errorf("report path %q must stay within the repository root %q", reportPath, root)
 	}
-	return reportPath, nil
+	if !strings.HasPrefix(reportPath, root+string(filepath.Separator)) {
+		return invalidPath()
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve repository root: %w", err)
+	}
+	ancestor := filepath.Dir(reportPath)
+	for {
+		if _, err := os.Lstat(ancestor); err == nil {
+			resolvedAncestor, err := filepath.EvalSymlinks(ancestor)
+			if err != nil {
+				return "", fmt.Errorf("resolve report directory: %w", err)
+			}
+			suffix, err := filepath.Rel(ancestor, reportPath)
+			if err != nil {
+				return "", err
+			}
+			rel, err := filepath.Rel(resolvedRoot, filepath.Join(resolvedAncestor, suffix))
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return invalidPath()
+			}
+			return reportPath, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("inspect report directory: %w", err)
+		}
+		ancestor = filepath.Dir(ancestor)
+	}
 }
 
 func validateRepository(root string) error {
