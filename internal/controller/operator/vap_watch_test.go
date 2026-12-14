@@ -3,6 +3,7 @@ package operator
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -39,6 +40,46 @@ func TestEnsureVAPWatch_AvailabilityErrorIsReturned(t *testing.T) {
 	env.expectEventEnqueuesOwner(t, &admissionv1.ValidatingAdmissionPolicy{ObjectMeta: ownedByCPPC("policy")})
 }
 
+// lockedInformer serializes the mutating calls on a controllertest.FakeInformer. The Kind source starts a
+// goroutine per watch, and a watch that failed to sync keeps adding its handler while the retried watch adds
+// another; the fake appends to a handler slice without a lock, unlike a real informer.
+type lockedInformer struct {
+	toolscache.SharedIndexInformer
+	mu sync.Mutex
+}
+
+func (i *lockedInformer) AddEventHandler(handler toolscache.ResourceEventHandler) (toolscache.ResourceEventHandlerRegistration, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.SharedIndexInformer.AddEventHandler(handler)
+}
+
+func (i *lockedInformer) AddEventHandlerWithResyncPeriod(handler toolscache.ResourceEventHandler,
+	resyncPeriod time.Duration) (toolscache.ResourceEventHandlerRegistration, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.SharedIndexInformer.AddEventHandlerWithResyncPeriod(handler, resyncPeriod)
+}
+
+func (i *lockedInformer) AddEventHandlerWithOptions(handler toolscache.ResourceEventHandler,
+	options toolscache.HandlerOptions) (toolscache.ResourceEventHandlerRegistration, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.SharedIndexInformer.AddEventHandlerWithOptions(handler, options)
+}
+
+func (i *lockedInformer) AddIndexers(indexers toolscache.Indexers) error {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.SharedIndexInformer.AddIndexers(indexers)
+}
+
+func (i *lockedInformer) RemoveEventHandler(registration toolscache.ResourceEventHandlerRegistration) error {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.SharedIndexInformer.RemoveEventHandler(registration)
+}
+
 // TestEnsureVAPWatch_BindingWatchFailureIsRetried guards the per-resource watch flags: a binding watch that fails
 // after the policy watch succeeded is retried on the next reconcile instead of being skipped forever.
 func TestEnsureVAPWatch_BindingWatchFailureIsRetried(t *testing.T) {
@@ -50,8 +91,9 @@ func TestEnsureVAPWatch_BindingWatchFailureIsRetried(t *testing.T) {
 
 	// The binding informer never syncs, as if its watch could not be started.
 	bindingGVK := admissionv1.SchemeGroupVersion.WithKind("ValidatingAdmissionPolicyBinding")
+	fakeBindingInformer := controllertest.NewFakeInformer()
 	env.informers.InformersByGVK = map[schema.GroupVersionKind]toolscache.SharedIndexInformer{
-		bindingGVK: controllertest.NewFakeInformer(),
+		bindingGVK: &lockedInformer{SharedIndexInformer: fakeBindingInformer},
 	}
 
 	available, err := env.r.ensureVAPWatch(context.Background())
@@ -61,7 +103,7 @@ func TestEnsureVAPWatch_BindingWatchFailureIsRetried(t *testing.T) {
 	g.Expect(env.r.vapBindingWatched).To(BeFalse(), "a watch that did not sync is not registered")
 
 	// The informer syncs: the next attempt registers the binding watch.
-	env.informers.InformersByGVK[bindingGVK].(*controllertest.FakeInformer).Synced()
+	fakeBindingInformer.Synced()
 	available, err = env.r.ensureVAPWatch(context.Background())
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(available).To(BeTrue())
