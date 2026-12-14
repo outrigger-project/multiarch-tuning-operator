@@ -3,11 +3,13 @@ package operator
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"testing"
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/openshift/multiarch-tuning-operator/api/v1beta1"
 	"github.com/openshift/multiarch-tuning-operator/pkg/utils"
 )
 
@@ -88,5 +90,25 @@ func TestBuildValidatingAdmissionPolicyBinding(t *testing.T) {
 	// operator namespace are already ignored by the handler.
 	if binding.Spec.MatchResources != nil {
 		t.Errorf("matchResources = %+v, want nil", binding.Spec.MatchResources)
+	}
+}
+
+func TestBuildRoleENoExecEventControllerDoesNotCreateEvents(t *testing.T) {
+	role := buildRoleENoExecEventController()
+
+	for _, rule := range role.Rules {
+		for _, resource := range rule.Resources {
+			if resource != v1beta1.ENoExecEventResource {
+				continue
+			}
+			// The ENoExecEvent ValidatingAdmissionPolicy only allows the daemon service account to create
+			// events: granting CREATE here would be dead RBAC.
+			if slices.Contains(rule.Verbs, CREATE) {
+				t.Errorf("rule for %s grants %q, want it absent", resource, CREATE)
+			}
+			if !slices.Contains(rule.Verbs, UPDATE) {
+				t.Errorf("rule for %s grants %v, want %q (the handler marks events as errored)", resource, rule.Verbs, UPDATE)
+			}
+		}
 	}
 }

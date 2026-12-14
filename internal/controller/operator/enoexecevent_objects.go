@@ -64,7 +64,9 @@ func buildRoleENoExecEventController() *rbacv1.Role {
 			{
 				APIGroups: []string{v1beta1.GroupVersion.Group},
 				Resources: []string{v1beta1.ENoExecEventResource},
-				Verbs:     []string{LIST, WATCH, GET, UPDATE, PATCH, CREATE, DELETE},
+				// No CREATE: the ENoExecEvent ValidatingAdmissionPolicy only allows the daemon service account
+				// to create events; the handler marks them as errored through updates.
+				Verbs: []string{LIST, WATCH, GET, UPDATE, PATCH, DELETE},
 			},
 			{
 				APIGroups: []string{""},

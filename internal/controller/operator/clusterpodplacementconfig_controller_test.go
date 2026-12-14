@@ -811,9 +811,13 @@ var _ = Describe("internal/Controller/ClusterPodPlacementConfig/ClusterPodPlacem
 			}).Should(Succeed())
 
 			By("Verifying the API server enforces the policy for other identities")
-			Expect(errors.IsForbidden(k8sClient.Create(ctx, builder.NewENoExecEvent().
-				WithName(framework.GenerateName()).WithNamespace(utils.Namespace()).Build()))).To(BeTrue(),
-				"creating an ENoExecEvent as a non-daemon identity should be forbidden")
+			// The policy object may exist a moment before the API server enforces it: retry, with a fresh
+			// event name per attempt so a create that slips through the race window cannot collide.
+			Eventually(func(g Gomega) {
+				g.Expect(errors.IsForbidden(k8sClient.Create(ctx, builder.NewENoExecEvent().
+					WithName(framework.GenerateName()).WithNamespace(utils.Namespace()).Build()))).To(BeTrue(),
+					"creating an ENoExecEvent as a non-daemon identity should be forbidden")
+			}).Should(Succeed())
 		})
 		It("should skip the ValidatingAdmissionPolicy when the API is not available", func() {
 			simulateVAPUnavailable.Store(true)
@@ -830,6 +834,29 @@ var _ = Describe("internal/Controller/ClusterPodPlacementConfig/ClusterPodPlacem
 				g.Expect(errors.IsNotFound(k8sClient.Get(ctx, crclient.ObjectKey{Name: utils.EnoexecVAPName},
 					&admissionv1.ValidatingAdmissionPolicyBinding{}))).To(BeTrue(), "the ValidatingAdmissionPolicyBinding should not exist")
 			}, "1s", "100ms").Should(Succeed())
+		})
+		It("should recreate the ValidatingAdmissionPolicy when it is deleted out of band", func() {
+			By("Creating the ClusterPodPlacementConfig with ExecFormatErrorMonitor enabled")
+			Expect(k8sClient.Create(ctx, builder.NewClusterPodPlacementConfig().WithName(common.SingletonResourceObjectName).
+				WithExecFormatErrorMonitor(true).Build())).To(Succeed(), "failed to create ClusterPodPlacementConfig")
+			validateReconcile(framework.MainPlugin, framework.ENoExecPlugin)
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, crclient.ObjectKey{Name: utils.EnoexecVAPName},
+					&admissionv1.ValidatingAdmissionPolicy{})).To(Succeed(), "the ValidatingAdmissionPolicy should exist")
+			}).Should(Succeed())
+
+			By("Deleting the ValidatingAdmissionPolicy out of band")
+			Expect(k8sClient.Delete(ctx, &admissionv1.ValidatingAdmissionPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: utils.EnoexecVAPName},
+			})).To(Succeed(), "failed to delete the ValidatingAdmissionPolicy")
+
+			// Shorter than the 5s progressing requeue: only the ownership watch can repair this fast.
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, crclient.ObjectKey{Name: utils.EnoexecVAPName},
+					&admissionv1.ValidatingAdmissionPolicy{})).To(Succeed(), "the ValidatingAdmissionPolicy should be recreated")
+				g.Expect(k8sClient.Get(ctx, crclient.ObjectKey{Name: utils.EnoexecVAPName},
+					&admissionv1.ValidatingAdmissionPolicyBinding{})).To(Succeed(), "the ValidatingAdmissionPolicyBinding should exist")
+			}).WithTimeout(2 * time.Second).Should(Succeed())
 		})
 		It("should delete the ValidatingAdmissionPolicy and its binding when the plugin is disabled", func() {
 			By("Creating the ClusterPodPlacementConfig with ExecFormatErrorMonitor enabled")
