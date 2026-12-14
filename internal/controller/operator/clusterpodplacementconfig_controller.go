@@ -77,12 +77,13 @@ type ClusterPodPlacementConfigReconciler struct {
 	controller controller.Controller
 	cache      cache.Cache
 
-	// monitoringWatchesMu guards serviceMonitorsWatched, prometheusRulesWatched and vapWatched,
-	// which record whether the ownership watch on the corresponding optional resource is registered.
-	monitoringWatchesMu    sync.Mutex
+	// watchesMu serializes the registration of the optional ownership watches (ServiceMonitor,
+	// PrometheusRule, ValidatingAdmissionPolicy and its binding).
+	watchesMu              sync.Mutex
 	serviceMonitorsWatched bool
 	prometheusRulesWatched bool
 	vapWatched             bool
+	vapBindingWatched      bool
 }
 
 const (
@@ -646,6 +647,7 @@ func (r *ClusterPodPlacementConfigReconciler) handleEnoexecDelete(ctx context.Co
 			ObjName:               utils.EnoexecDaemonSet,
 		},
 		// Cluster-scoped: the owner reference GC does not fire when the plugin is disabled.
+		// The binding is deleted before the policy it references.
 		{
 			NamespacedTypedClient: r.ClientSet.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings(),
 			ObjName:               utils.EnoexecVAPName,
@@ -1335,19 +1337,23 @@ func (r *ClusterPodPlacementConfigReconciler) ensureVAPWatch(ctx context.Context
 	}
 
 	log := ctrllog.FromContext(ctx)
-	r.monitoringWatchesMu.Lock()
-	defer r.monitoringWatchesMu.Unlock()
+	r.watchesMu.Lock()
+	defer r.watchesMu.Unlock()
 	if !r.vapWatched {
 		// Registered lazily, like the monitoring watches: on clusters that do not serve the API, an ownership
 		// watch registered at startup would never sync.
 		if err := r.watchOwned(ctx, &admissionv1.ValidatingAdmissionPolicy{}); err != nil {
 			return false, fmt.Errorf("unable to watch ValidatingAdmissionPolicy objects: %w", err)
 		}
+		r.vapWatched = true
+		log.Info("Started watching the ValidatingAdmissionPolicy objects")
+	}
+	if !r.vapBindingWatched {
 		if err := r.watchOwned(ctx, &admissionv1.ValidatingAdmissionPolicyBinding{}); err != nil {
 			return false, fmt.Errorf("unable to watch ValidatingAdmissionPolicyBinding objects: %w", err)
 		}
-		r.vapWatched = true
-		log.Info("Started watching the ValidatingAdmissionPolicy objects")
+		r.vapBindingWatched = true
+		log.Info("Started watching the ValidatingAdmissionPolicyBinding objects")
 	}
 	return true, nil
 }
@@ -1391,8 +1397,8 @@ func (r *ClusterPodPlacementConfigReconciler) ensureMonitoring(ctx context.Conte
 	}
 
 	log := ctrllog.FromContext(ctx)
-	r.monitoringWatchesMu.Lock()
-	defer r.monitoringWatchesMu.Unlock()
+	r.watchesMu.Lock()
+	defer r.watchesMu.Unlock()
 	if !r.serviceMonitorsWatched {
 		if err := r.watchOwned(ctx, &monitoringv1.ServiceMonitor{}); err != nil {
 			return false, fmt.Errorf("unable to watch ServiceMonitor objects: %w", err)

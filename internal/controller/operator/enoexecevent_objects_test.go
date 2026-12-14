@@ -46,6 +46,8 @@ func TestBuildValidatingAdmissionPolicy(t *testing.T) {
 	// username is derived from it rather than from a hardcoded namespace.
 	wantExpression := fmt.Sprintf(`request.userInfo.username == "system:serviceaccount:%s:%s"`,
 		utils.Namespace(), utils.EnoexecDaemonSet)
+	// Denied creates must say who is allowed, otherwise the 403 gives no pointer to the cause.
+	const wantMessage = "only the enoexec-event-daemon service account may create ENoExecEvents"
 
 	if len(vap.Spec.Validations) != 1 {
 		t.Fatalf("validations = %+v, want exactly one", vap.Spec.Validations)
@@ -53,6 +55,9 @@ func TestBuildValidatingAdmissionPolicy(t *testing.T) {
 	validation := vap.Spec.Validations[0]
 	if validation.Expression != wantExpression {
 		t.Errorf("validations[0].expression = %q, want %q", validation.Expression, wantExpression)
+	}
+	if validation.Message != wantMessage {
+		t.Errorf("validations[0].message = %q, want %q", validation.Message, wantMessage)
 	}
 	// Validation.Reason is a closed enum: only Forbidden, Invalid and RequestEntityTooLarge are
 	// accepted by the API server, and a rejected value makes the whole policy fail to create.

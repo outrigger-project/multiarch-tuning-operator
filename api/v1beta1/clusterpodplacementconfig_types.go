@@ -220,8 +220,8 @@ func (s *ClusterPodPlacementConfigStatus) buildConditions() {
 //
 // SECURITY: The Cluster scope of this resource is an authorization boundary.
 // The CPPC drives the operand MutatingWebhookConfiguration namespaceSelector and the
-// cluster-wide operand ClusterRole minting (see internal/controller/operator/podplacement_objects.go),
-// so it must never become Namespaced: namespace-scoped edit must not be able to modify it.
+// cluster-wide operand ClusterRoles, so it must never become Namespaced: namespace-scoped
+// edit must not be able to modify it.
 //
 // +kubebuilder:object:root=true
 // +kubebuilder:storageversion

@@ -290,7 +290,8 @@ func buildValidatingAdmissionPolicy() *admissionv1.ValidatingAdmissionPolicy {
 				{
 					Expression: fmt.Sprintf("request.userInfo.username == %q",
 						fmt.Sprintf("system:serviceaccount:%s:%s", utils.Namespace(), utils.EnoexecDaemonSet)),
-					Reason: utils.NewPtr(metav1.StatusReasonForbidden),
+					Message: "only the enoexec-event-daemon service account may create ENoExecEvents",
+					Reason:  utils.NewPtr(metav1.StatusReasonForbidden),
 				},
 			},
 			FailurePolicy: utils.NewPtr(admissionv1.Fail),

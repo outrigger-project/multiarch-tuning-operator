@@ -10,6 +10,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
+	admissionv1 "k8s.io/api/admissionregistration/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -51,26 +52,45 @@ type monitoringTestEnv struct {
 	requests chan reconcile.Request
 }
 
-// newMonitoringTestEnv returns a reconciler whose monitoring availability checks return, in order, the given
-// results (the last one is returned for any further check), backed by a real, running controller whose watches are
-// served by a fake informer cache, so that registered watches are actually started and synced, and events delivered.
-// The default monitoringAvailableFunc is restored, and the controller stopped, at the end of the test.
+// availabilityFunc is the shared signature of the overridable API availability checks.
+type availabilityFunc = func(context.Context, *ClusterPodPlacementConfigReconciler) (bool, error)
+
+// newMonitoringTestEnv returns a reconciler whose monitoring availability checks return, in order, the given results.
+// See newOptionalWatchTestEnv.
 func newMonitoringTestEnv(t *testing.T, results ...availabilityResult) *monitoringTestEnv {
 	t.Helper()
+	return newOptionalWatchTestEnv(t, &monitoringAvailableFunc, results...)
+}
+
+// newVAPWatchTestEnv is newMonitoringTestEnv for the ValidatingAdmissionPolicy availability check.
+func newVAPWatchTestEnv(t *testing.T, results ...availabilityResult) *monitoringTestEnv {
+	t.Helper()
+	return newOptionalWatchTestEnv(t, &vapAvailableFunc, results...)
+}
+
+// newOptionalWatchTestEnv returns a reconciler whose availability check returns, in order, the given
+// results (the last one is returned for any further check), backed by a real, running controller whose watches are
+// served by a fake informer cache, so that registered watches are actually started and synced, and events delivered.
+// The default check function is restored, and the controller stopped, at the end of the test.
+func newOptionalWatchTestEnv(t *testing.T, check *availabilityFunc, results ...availabilityResult) *monitoringTestEnv {
+	t.Helper()
 	checks := 0
-	defaultFunc := monitoringAvailableFunc
-	monitoringAvailableFunc = func(context.Context, *ClusterPodPlacementConfigReconciler) (bool, error) {
+	defaultFunc := *check
+	*check = func(context.Context, *ClusterPodPlacementConfigReconciler) (bool, error) {
 		res := results[min(checks, len(results)-1)]
 		checks++
 		return res.available, res.err
 	}
-	t.Cleanup(func() { monitoringAvailableFunc = defaultFunc })
+	t.Cleanup(func() { *check = defaultFunc })
 
 	scheme := runtime.NewScheme()
 	if err := multiarchv1beta1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
 	if err := monitoringv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := admissionv1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
 	// The owner-based event handler maps the owner reference to a request using the REST mapper, which must know

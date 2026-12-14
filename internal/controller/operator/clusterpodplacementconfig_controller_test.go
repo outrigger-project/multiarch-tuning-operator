@@ -814,8 +814,15 @@ var _ = Describe("internal/Controller/ClusterPodPlacementConfig/ClusterPodPlacem
 			// The policy object may exist a moment before the API server enforces it: retry, with a fresh
 			// event name per attempt so a create that slips through the race window cannot collide.
 			Eventually(func(g Gomega) {
-				g.Expect(errors.IsForbidden(k8sClient.Create(ctx, builder.NewENoExecEvent().
-					WithName(framework.GenerateName()).WithNamespace(utils.Namespace()).Build()))).To(BeTrue(),
+				enee := builder.NewENoExecEvent().
+					WithName(framework.GenerateName()).WithNamespace(utils.Namespace()).Build()
+				err := k8sClient.Create(ctx, enee)
+				if err == nil {
+					// Enforcement raced the policy creation: do not leave the event behind for the next specs.
+					g.Expect(k8sClient.Delete(ctx, enee)).To(Succeed(),
+						"failed to clean up the ENoExecEvent created before the policy was enforced")
+				}
+				g.Expect(errors.IsForbidden(err)).To(BeTrue(),
 					"creating an ENoExecEvent as a non-daemon identity should be forbidden")
 			}).Should(Succeed())
 		})
@@ -834,6 +841,37 @@ var _ = Describe("internal/Controller/ClusterPodPlacementConfig/ClusterPodPlacem
 				g.Expect(errors.IsNotFound(k8sClient.Get(ctx, crclient.ObjectKey{Name: utils.EnoexecVAPName},
 					&admissionv1.ValidatingAdmissionPolicyBinding{}))).To(BeTrue(), "the ValidatingAdmissionPolicyBinding should not exist")
 			}, "1s", "100ms").Should(Succeed())
+		})
+		It("should keep reconciling and retry when the availability check errors", func() {
+			By("Simulating a failure of the ValidatingAdmissionPolicy availability check")
+			simulateVAPCheckError.Store(true)
+			DeferCleanup(func() { simulateVAPCheckError.Store(false) })
+
+			By("Creating the ClusterPodPlacementConfig with ExecFormatErrorMonitor enabled")
+			Expect(k8sClient.Create(ctx, builder.NewClusterPodPlacementConfig().WithName(common.SingletonResourceObjectName).
+				WithExecFormatErrorMonitor(true).Build())).To(Succeed(), "failed to create ClusterPodPlacementConfig")
+
+			// The check error is returned to reconcile() so the request is retried; the core operand and the rest
+			// of the plugin are still applied, only the policy is skipped.
+			validateReconcile(framework.MainPlugin, framework.ENoExecPlugin)
+			Consistently(func(g Gomega) {
+				g.Expect(errors.IsNotFound(k8sClient.Get(ctx, crclient.ObjectKey{Name: utils.EnoexecVAPName},
+					&admissionv1.ValidatingAdmissionPolicy{}))).To(BeTrue(), "the policy should not exist while the check fails")
+				g.Expect(errors.IsNotFound(k8sClient.Get(ctx, crclient.ObjectKey{Name: utils.EnoexecVAPName},
+					&admissionv1.ValidatingAdmissionPolicyBinding{}))).To(BeTrue(), "the binding should not exist while the check fails")
+			}, "1s", "100ms").Should(Succeed())
+
+			By("Clearing the simulated failure and triggering a reconcile")
+			simulateVAPCheckError.Store(false)
+			Expect(k8sClient.Delete(ctx, &corev1.Service{ObjectMeta: metav1.ObjectMeta{
+				Name:      utils.PodPlacementWebhookName,
+				Namespace: utils.Namespace(),
+			}})).To(Succeed(), "failed to delete service "+utils.PodPlacementWebhookName)
+
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, crclient.ObjectKey{Name: utils.EnoexecVAPName},
+					&admissionv1.ValidatingAdmissionPolicy{})).To(Succeed(), "the policy should be created once the check recovers")
+			}).Should(Succeed(), "the retried reconcile should create the policy")
 		})
 		It("should recreate the ValidatingAdmissionPolicy when it is deleted out of band", func() {
 			By("Creating the ClusterPodPlacementConfig with ExecFormatErrorMonitor enabled")
