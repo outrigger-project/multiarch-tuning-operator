@@ -19,10 +19,6 @@ import (
 	"github.com/openshift/multiarch-tuning-operator/pkg/utils"
 )
 
-// EnoexecEventCreator is the validation reason reported when an enoexecevent create
-// does not come from the ENoExecEvent daemon service account.
-const EnoexecEventCreator metav1.StatusReason = "EnoexecEventCreator"
-
 func buildClusterRoleENoExecEventsController() *rbacv1.ClusterRole {
 	return buildClusterRole(utils.EnoexecControllerName, []rbacv1.PolicyRule{
 		{
@@ -292,7 +288,7 @@ func buildValidatingAdmissionPolicy() *admissionv1.ValidatingAdmissionPolicy {
 				{
 					Expression: fmt.Sprintf("request.userInfo.username == %q",
 						fmt.Sprintf("system:serviceaccount:%s:%s", utils.Namespace(), utils.EnoexecDaemonSet)),
-					Reason: utils.NewPtr(EnoexecEventCreator),
+					Reason: utils.NewPtr(metav1.StatusReasonForbidden),
 				},
 			},
 			FailurePolicy: utils.NewPtr(admissionv1.Fail),

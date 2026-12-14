@@ -144,6 +144,10 @@ const (
 //+kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=mutatingwebhookconfigurations,resourceNames=pod-placement-mutating-webhook-configuration,verbs=get;update;patch;delete
 //+kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=mutatingwebhookconfigurations/status,verbs=get
 
+// Same scoping for the ENoExecEvent ValidatingAdmissionPolicy and its binding.
+//+kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,verbs=create;list;watch
+//+kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,resourceNames=multiarch-enoexecevent-restricted,verbs=get;update;patch;delete
+
 //+kubebuilder:rbac:groups=core,resources=namespaces,verbs=get;update
 //+kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;update;patch
 //+kubebuilder:rbac:groups=core,resources=pods/status,verbs=get;update
@@ -640,6 +644,15 @@ func (r *ClusterPodPlacementConfigReconciler) handleEnoexecDelete(ctx context.Co
 			NamespacedTypedClient: r.ClientSet.AppsV1().DaemonSets(utils.Namespace()),
 			ObjName:               utils.EnoexecDaemonSet,
 		},
+		// Cluster-scoped: the owner reference GC does not fire when the plugin is disabled.
+		{
+			NamespacedTypedClient: r.ClientSet.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings(),
+			ObjName:               utils.EnoexecVAPName,
+		},
+		{
+			NamespacedTypedClient: r.ClientSet.AdmissionregistrationV1().ValidatingAdmissionPolicies(),
+			ObjName:               utils.EnoexecVAPName,
+		},
 	}
 	log.Info("Deleting the DaemonSet ENoExecEvent resources")
 	if err := utils.DeleteResources(ctx, daemonSetRelatedObjsToDelete); err != nil {
@@ -790,7 +803,13 @@ func (r *ClusterPodPlacementConfigReconciler) reconcile(ctx context.Context, clu
 
 	execFormatErrorObjects := []client.Object{}
 	if clusterPodPlacementConfig.PluginsEnabled(common.ExecFormatErrorMonitorPluginName) {
-		execFormatErrorObjects, err = r.buildENoExecEventObjects(ctx, clusterPodPlacementConfig, monitoringAvailable)
+		// The ValidatingAdmissionPolicy API is not served before Kubernetes 1.30: skip the policy there rather
+		// than failing the reconcile. The policy is optional, like the monitoring resources.
+		vapAvailable, vapErr := r.isVAPAvailable(ctx)
+		if vapErr != nil {
+			log.Error(vapErr, "Unable to determine the availability of the ValidatingAdmissionPolicy API. The ENoExecEvent policy will not be reconciled until it succeeds")
+		}
+		execFormatErrorObjects, err = r.buildENoExecEventObjects(ctx, clusterPodPlacementConfig, monitoringAvailable, vapAvailable)
 		if err != nil {
 			return err
 		}
@@ -977,8 +996,9 @@ func (r *ClusterPodPlacementConfigReconciler) buildPodPlacementConfigObjects(clu
 
 // buildENoExecEventObjects builds the ENoExecEvent plugin resources (ServiceAccounts, RBAC, Deployment, ServiceMonitors)
 // excluding the DaemonSet, which is conditionally appended in reconcile() based on SA readiness.
+// The ValidatingAdmissionPolicy and its binding are included only when the API is available.
 func (r *ClusterPodPlacementConfigReconciler) buildENoExecEventObjects(ctx context.Context, clusterPodPlacementConfig *multiarchv1beta1.ClusterPodPlacementConfig,
-	monitoringAvailable bool) ([]client.Object, error) {
+	monitoringAvailable bool, vapAvailable bool) ([]client.Object, error) {
 	log := ctrllog.FromContext(ctx)
 	logVerbosityLevel := clusterPodPlacementConfig.Spec.LogVerbosity.ToZapLevelInt()
 
@@ -1066,6 +1086,11 @@ func (r *ClusterPodPlacementConfigReconciler) buildENoExecEventObjects(ctx conte
 		)
 	} else {
 		log.V(1).Info("servicemonitors.monitoring.coreos.com or prometheusrules.monitoring.coreos.com is not available or availability could not be determined. Skipping the creation of the monitoring resources")
+	}
+	if vapAvailable {
+		objects = append(objects, buildValidatingAdmissionPolicy(), buildValidatingAdmissionPolicyBinding())
+	} else {
+		log.V(1).Info("validatingadmissionpolicies.admissionregistration.k8s.io is not available or availability could not be determined. Skipping the creation of the ENoExecEvent ValidatingAdmissionPolicy")
 	}
 	return objects, nil
 }
@@ -1272,6 +1297,29 @@ var monitoringAvailableFunc = func(ctx context.Context, r *ClusterPodPlacementCo
 // prometheusrules.monitoring.coreos.com) are served.
 func (r *ClusterPodPlacementConfigReconciler) isMonitoringAvailable(ctx context.Context) (bool, error) {
 	return monitoringAvailableFunc(ctx, r)
+}
+
+// vapAvailableFunc wraps the logic to check the ValidatingAdmissionPolicy API availability.
+// The API is only served by clusters running Kubernetes 1.30 or later: on older clusters the
+// ENoExecEvent policy is skipped and the operand keeps working. It is a variable so that tests can replace it.
+// It queries discovery rather than utils.IsResourceAvailable because that helper always lists in a
+// namespace, and an empty list on a cluster-scoped resource reads as "not served".
+var vapAvailableFunc = func(ctx context.Context, r *ClusterPodPlacementConfigReconciler) (bool, error) {
+	resources, err := r.ClientSet.Discovery().ServerResourcesForGroupVersion(admissionv1.SchemeGroupVersion.String())
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(resources.APIResources, func(resource metav1.APIResource) bool {
+		return resource.Name == "validatingadmissionpolicies"
+	}), nil
+}
+
+// isVAPAvailable reports whether validatingadmissionpolicies.admissionregistration.k8s.io is served.
+func (r *ClusterPodPlacementConfigReconciler) isVAPAvailable(ctx context.Context) (bool, error) {
+	return vapAvailableFunc(ctx, r)
 }
 
 // monitoringWatchSyncTimeout bounds the time watchOwned waits for a newly registered watch to sync.

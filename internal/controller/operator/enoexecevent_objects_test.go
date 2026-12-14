@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/openshift/multiarch-tuning-operator/pkg/utils"
 )
@@ -51,11 +52,23 @@ func TestBuildValidatingAdmissionPolicy(t *testing.T) {
 	if validation.Expression != wantExpression {
 		t.Errorf("validations[0].expression = %q, want %q", validation.Expression, wantExpression)
 	}
-	if validation.Reason == nil || *validation.Reason != EnoexecEventCreator {
-		t.Errorf("validations[0].reason = %v, want %q", validation.Reason, EnoexecEventCreator)
+	// Validation.Reason is a closed enum: only Forbidden, Invalid and RequestEntityTooLarge are
+	// accepted by the API server, and a rejected value makes the whole policy fail to create.
+	if validation.Reason == nil || *validation.Reason != metav1.StatusReasonForbidden {
+		t.Errorf("validations[0].reason = %v, want %q", validation.Reason, metav1.StatusReasonForbidden)
 	}
 	if len(vap.Spec.AuditAnnotations) != 0 {
 		t.Errorf("auditAnnotations = %+v, want empty", vap.Spec.AuditAnnotations)
+	}
+	// No selectors and no exclusions: a stray selector could take the CREATE-only rule out of scope.
+	if vap.Spec.MatchConstraints.NamespaceSelector != nil {
+		t.Errorf("namespaceSelector = %+v, want nil", vap.Spec.MatchConstraints.NamespaceSelector)
+	}
+	if vap.Spec.MatchConstraints.ObjectSelector != nil {
+		t.Errorf("objectSelector = %+v, want nil", vap.Spec.MatchConstraints.ObjectSelector)
+	}
+	if len(vap.Spec.MatchConstraints.ExcludeResourceRules) != 0 {
+		t.Errorf("excludeResourceRules = %+v, want empty", vap.Spec.MatchConstraints.ExcludeResourceRules)
 	}
 }
 
