@@ -262,16 +262,32 @@ func buildDeploymentENoExecEventHandler(logVerbosity int) *appsv1.Deployment {
 	return d
 }
 
+const (
+	// TypeMeta is set on the policy objects so that the apply path can determine their GroupKind (and
+	// therefore whether the stored object can be skipped).
+	ValidatingAdmissionPolicyKind        = "ValidatingAdmissionPolicy"
+	ValidatingAdmissionPolicyBindingKind = "ValidatingAdmissionPolicyBinding"
+)
+
 // buildValidatingAdmissionPolicy restricts enoexecevents creation to the ENoExecEvent daemon
 // service account. UPDATE is deliberately not matched: the handler marks events as error
 // through updates as a different service account.
 func buildValidatingAdmissionPolicy() *admissionv1.ValidatingAdmissionPolicy {
 	return &admissionv1.ValidatingAdmissionPolicy{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: admissionv1.SchemeGroupVersion.String(),
+			Kind:       ValidatingAdmissionPolicyKind,
+		},
 		ObjectMeta: metav1.ObjectMeta{
 			Name: utils.EnoexecVAPName,
 		},
 		Spec: admissionv1.ValidatingAdmissionPolicySpec{
 			MatchConstraints: &admissionv1.MatchResources{
+				// The selectors, the match policy and the rule scope carry the values the apiserver defaults, so
+				// the built object equals the stored one and the apply path does not rewrite it on every reconcile.
+				NamespaceSelector: &metav1.LabelSelector{},
+				ObjectSelector:    &metav1.LabelSelector{},
+				MatchPolicy:       utils.NewPtr(admissionv1.Equivalent),
 				ResourceRules: []admissionv1.NamedRuleWithOperations{
 					{
 						RuleWithOperations: admissionv1.RuleWithOperations{
@@ -281,6 +297,7 @@ func buildValidatingAdmissionPolicy() *admissionv1.ValidatingAdmissionPolicy {
 								// All versions: a future version of the resource must not bypass the policy.
 								APIVersions: []string{"*"},
 								Resources:   []string{v1beta1.ENoExecEventResource},
+								Scope:       utils.NewPtr(admissionv1.AllScopes),
 							},
 						},
 					},
@@ -290,7 +307,7 @@ func buildValidatingAdmissionPolicy() *admissionv1.ValidatingAdmissionPolicy {
 				{
 					Expression: fmt.Sprintf("request.userInfo.username == %q",
 						fmt.Sprintf("system:serviceaccount:%s:%s", utils.Namespace(), utils.EnoexecDaemonSet)),
-					Message: "only the enoexec-event-daemon service account may create ENoExecEvents",
+					Message: fmt.Sprintf("only the %s service account may create ENoExecEvents", utils.EnoexecDaemonSet),
 					Reason:  utils.NewPtr(metav1.StatusReasonForbidden),
 				},
 			},
@@ -301,6 +318,10 @@ func buildValidatingAdmissionPolicy() *admissionv1.ValidatingAdmissionPolicy {
 
 func buildValidatingAdmissionPolicyBinding() *admissionv1.ValidatingAdmissionPolicyBinding {
 	return &admissionv1.ValidatingAdmissionPolicyBinding{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: admissionv1.SchemeGroupVersion.String(),
+			Kind:       ValidatingAdmissionPolicyBindingKind,
+		},
 		ObjectMeta: metav1.ObjectMeta{
 			Name: utils.EnoexecVAPName,
 		},

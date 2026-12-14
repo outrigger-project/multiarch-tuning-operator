@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	errorutils "k8s.io/apimachinery/pkg/util/errors"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
@@ -1305,24 +1306,37 @@ func (r *ClusterPodPlacementConfigReconciler) isMonitoringAvailable(ctx context.
 }
 
 // vapAvailableFunc wraps the logic to check the ValidatingAdmissionPolicy API availability.
+// Both validatingadmissionpolicies and validatingadmissionpolicybindings are required, as the reconciler creates
+// and watches both: a policy without its binding enforces nothing.
 // The API is only served by clusters running Kubernetes 1.30 or later: on older clusters the
 // ENoExecEvent policy is skipped and the operand keeps working. It is a variable so that tests can replace it.
 // It queries discovery rather than utils.IsResourceAvailable because that helper always lists in a
 // namespace, and an empty list on a cluster-scoped resource reads as "not served".
 var vapAvailableFunc = func(ctx context.Context, r *ClusterPodPlacementConfigReconciler) (bool, error) {
-	resources, err := r.ClientSet.Discovery().ServerResourcesForGroupVersion(admissionv1.SchemeGroupVersion.String())
+	return vapResourcesAvailable(r.ClientSet.Discovery())
+}
+
+// vapResourcesAvailable reports whether the discovery client serves both ValidatingAdmissionPolicy resources.
+func vapResourcesAvailable(discoveryClient discovery.DiscoveryInterface) (bool, error) {
+	resources, err := discoveryClient.ServerResourcesForGroupVersion(admissionv1.SchemeGroupVersion.String())
 	if apierrors.IsNotFound(err) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	return slices.ContainsFunc(resources.APIResources, func(resource metav1.APIResource) bool {
-		return resource.Name == "validatingadmissionpolicies"
-	}), nil
+	for _, required := range []string{"validatingadmissionpolicies", "validatingadmissionpolicybindings"} {
+		served := slices.ContainsFunc(resources.APIResources, func(resource metav1.APIResource) bool {
+			return resource.Name == required
+		})
+		if !served {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
-// isVAPAvailable reports whether validatingadmissionpolicies.admissionregistration.k8s.io is served.
+// isVAPAvailable reports whether both validatingadmissionpolicies and validatingadmissionpolicybindings are served.
 func (r *ClusterPodPlacementConfigReconciler) isVAPAvailable(ctx context.Context) (bool, error) {
 	return vapAvailableFunc(ctx, r)
 }

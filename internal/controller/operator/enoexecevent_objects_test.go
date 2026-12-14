@@ -19,6 +19,11 @@ func TestBuildValidatingAdmissionPolicy(t *testing.T) {
 	if vap.Name != utils.EnoexecVAPName {
 		t.Errorf("name = %q, want %q", vap.Name, utils.EnoexecVAPName)
 	}
+	// TypeMeta is required for the apply path to resolve the GroupKind and skip unchanged objects.
+	if vap.APIVersion != admissionv1.SchemeGroupVersion.String() || vap.Kind != ValidatingAdmissionPolicyKind {
+		t.Errorf("typeMeta = %q/%q, want %q/%q", vap.APIVersion, vap.Kind,
+			admissionv1.SchemeGroupVersion.String(), ValidatingAdmissionPolicyKind)
+	}
 
 	if vap.Spec.MatchConstraints == nil {
 		t.Fatal("matchConstraints is nil")
@@ -31,6 +36,7 @@ func TestBuildValidatingAdmissionPolicy(t *testing.T) {
 				APIGroups:   []string{"multiarch.openshift.io"},
 				APIVersions: []string{"*"},
 				Resources:   []string{"enoexecevents"},
+				Scope:       utils.NewPtr(admissionv1.AllScopes),
 			},
 		},
 	}
@@ -42,12 +48,18 @@ func TestBuildValidatingAdmissionPolicy(t *testing.T) {
 		t.Errorf("failurePolicy = %v, want %q", vap.Spec.FailurePolicy, admissionv1.Fail)
 	}
 
+	// The apiserver defaults these, so the builder sets them explicitly: the built object must equal the stored
+	// one, or the apply path rewrites the policy on every reconcile.
+	if mp := vap.Spec.MatchConstraints.MatchPolicy; mp == nil || *mp != admissionv1.Equivalent {
+		t.Errorf("matchPolicy = %v, want %q", mp, admissionv1.Equivalent)
+	}
+
 	// utils.Namespace() is read from NAMESPACE at process init, so the expected
 	// username is derived from it rather than from a hardcoded namespace.
 	wantExpression := fmt.Sprintf(`request.userInfo.username == "system:serviceaccount:%s:%s"`,
 		utils.Namespace(), utils.EnoexecDaemonSet)
 	// Denied creates must say who is allowed, otherwise the 403 gives no pointer to the cause.
-	const wantMessage = "only the enoexec-event-daemon service account may create ENoExecEvents"
+	wantMessage := fmt.Sprintf("only the %s service account may create ENoExecEvents", utils.EnoexecDaemonSet)
 
 	if len(vap.Spec.Validations) != 1 {
 		t.Fatalf("validations = %+v, want exactly one", vap.Spec.Validations)
@@ -67,12 +79,19 @@ func TestBuildValidatingAdmissionPolicy(t *testing.T) {
 	if len(vap.Spec.AuditAnnotations) != 0 {
 		t.Errorf("auditAnnotations = %+v, want empty", vap.Spec.AuditAnnotations)
 	}
-	// No selectors and no exclusions: a stray selector could take the CREATE-only rule out of scope.
-	if vap.Spec.MatchConstraints.NamespaceSelector != nil {
-		t.Errorf("namespaceSelector = %+v, want nil", vap.Spec.MatchConstraints.NamespaceSelector)
-	}
-	if vap.Spec.MatchConstraints.ObjectSelector != nil {
-		t.Errorf("objectSelector = %+v, want nil", vap.Spec.MatchConstraints.ObjectSelector)
+	// Empty selectors (the apiserver default) and no exclusions: anything non-empty could take the CREATE-only
+	// rule out of scope.
+	for name, selector := range map[string]*metav1.LabelSelector{
+		"namespaceSelector": vap.Spec.MatchConstraints.NamespaceSelector,
+		"objectSelector":    vap.Spec.MatchConstraints.ObjectSelector,
+	} {
+		if selector == nil {
+			t.Errorf("%s = nil, want an empty selector", name)
+			continue
+		}
+		if len(selector.MatchLabels) != 0 || len(selector.MatchExpressions) != 0 {
+			t.Errorf("%s = %+v, want an empty selector", name, selector)
+		}
 	}
 	if len(vap.Spec.MatchConstraints.ExcludeResourceRules) != 0 {
 		t.Errorf("excludeResourceRules = %+v, want empty", vap.Spec.MatchConstraints.ExcludeResourceRules)
@@ -84,6 +103,10 @@ func TestBuildValidatingAdmissionPolicyBinding(t *testing.T) {
 
 	if binding.Name != utils.EnoexecVAPName {
 		t.Errorf("name = %q, want %q", binding.Name, utils.EnoexecVAPName)
+	}
+	if binding.APIVersion != admissionv1.SchemeGroupVersion.String() || binding.Kind != ValidatingAdmissionPolicyBindingKind {
+		t.Errorf("typeMeta = %q/%q, want %q/%q", binding.APIVersion, binding.Kind,
+			admissionv1.SchemeGroupVersion.String(), ValidatingAdmissionPolicyBindingKind)
 	}
 	if binding.Spec.PolicyName != utils.EnoexecVAPName {
 		t.Errorf("policyName = %q, want %q", binding.Spec.PolicyName, utils.EnoexecVAPName)

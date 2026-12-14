@@ -9,7 +9,10 @@ import (
 	. "github.com/onsi/gomega"
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	fakediscovery "k8s.io/client-go/discovery/fake"
+	fakeclientset "k8s.io/client-go/kubernetes/fake"
 	toolscache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllertest"
 )
@@ -65,4 +68,57 @@ func TestEnsureVAPWatch_BindingWatchFailureIsRetried(t *testing.T) {
 	g.Expect(env.r.vapBindingWatched).To(BeTrue())
 	// The policy watch is registered once; the binding watch twice (the failed attempt and the retry).
 	g.Expect(env.ctrl.watches.Load()).To(BeEquivalentTo(3), "the policy watch must not be re-registered")
+}
+
+// TestVAPAvailableFunc_RequiresPolicyAndBinding guards the availability contract: the policy is useless without its
+// binding, so a cluster serving only one of the two must be treated as not available (fail-open: no error).
+func TestVAPAvailableFunc_RequiresPolicyAndBinding(t *testing.T) {
+	g := NewWithT(t)
+	groupVersion := admissionv1.SchemeGroupVersion.String()
+
+	tests := []struct {
+		name      string
+		resources []*metav1.APIResourceList
+		want      bool
+	}{
+		{
+			name: "both served",
+			resources: []*metav1.APIResourceList{{
+				GroupVersion: groupVersion,
+				APIResources: []metav1.APIResource{{Name: "validatingadmissionpolicies"}, {Name: "validatingadmissionpolicybindings"}},
+			}},
+			want: true,
+		},
+		{
+			name: "policy only",
+			resources: []*metav1.APIResourceList{{
+				GroupVersion: groupVersion,
+				APIResources: []metav1.APIResource{{Name: "validatingadmissionpolicies"}},
+			}},
+			want: false,
+		},
+		{
+			name: "binding only",
+			resources: []*metav1.APIResourceList{{
+				GroupVersion: groupVersion,
+				APIResources: []metav1.APIResource{{Name: "validatingadmissionpolicybindings"}},
+			}},
+			want: false,
+		},
+		{
+			name:      "group/version not served",
+			resources: nil,
+			want:      false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clientSet := fakeclientset.NewSimpleClientset()
+			clientSet.Discovery().(*fakediscovery.FakeDiscovery).Resources = tt.resources
+
+			available, err := vapResourcesAvailable(clientSet.Discovery())
+			g.Expect(err).NotTo(HaveOccurred(), "an absent API is not an error")
+			g.Expect(available).To(Equal(tt.want))
+		})
+	}
 }
