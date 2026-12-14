@@ -466,6 +466,17 @@ func TestResolveReportPath(t *testing.T) {
 	}
 }
 
+func TestResolveReportPathRejectsSymlinkEscape(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, "reports")); err != nil {
+		t.Fatal(err)
+	}
+	if path, err := resolveReportPath(root, filepath.Join("reports", "nested", "report.json")); err == nil {
+		t.Fatalf("resolveReportPath() = %q, want rejection of symlinked parent outside root", path)
+	}
+}
+
 func TestExecuteRejectsReportPathOutsideRepositoryRoot(t *testing.T) {
 	root := cliFixture(t)
 	var stdout, stderr bytes.Buffer
