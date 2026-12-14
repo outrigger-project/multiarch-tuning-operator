@@ -1,0 +1,79 @@
+package operator
+
+import (
+	"fmt"
+	"reflect"
+	"testing"
+
+	admissionv1 "k8s.io/api/admissionregistration/v1"
+
+	"github.com/openshift/multiarch-tuning-operator/pkg/utils"
+)
+
+func TestBuildValidatingAdmissionPolicy(t *testing.T) {
+	vap := buildValidatingAdmissionPolicy()
+
+	if vap.Name != utils.EnoexecVAPName {
+		t.Errorf("name = %q, want %q", vap.Name, utils.EnoexecVAPName)
+	}
+
+	if vap.Spec.MatchConstraints == nil {
+		t.Fatal("matchConstraints is nil")
+	}
+	// CREATE only: the handler marks events as error through updates, as a different service account.
+	wantRule := admissionv1.NamedRuleWithOperations{
+		RuleWithOperations: admissionv1.RuleWithOperations{
+			Operations: []admissionv1.OperationType{admissionv1.Create},
+			Rule: admissionv1.Rule{
+				APIGroups:   []string{"multiarch.openshift.io"},
+				APIVersions: []string{"*"},
+				Resources:   []string{"enoexecevents"},
+			},
+		},
+	}
+	if rules := vap.Spec.MatchConstraints.ResourceRules; len(rules) != 1 || !reflect.DeepEqual(rules[0], wantRule) {
+		t.Errorf("resourceRules = %+v, want exactly [%+v]", rules, wantRule)
+	}
+
+	if vap.Spec.FailurePolicy == nil || *vap.Spec.FailurePolicy != admissionv1.Fail {
+		t.Errorf("failurePolicy = %v, want %q", vap.Spec.FailurePolicy, admissionv1.Fail)
+	}
+
+	// utils.Namespace() is read from NAMESPACE at process init, so the expected
+	// username is derived from it rather than from a hardcoded namespace.
+	wantExpression := fmt.Sprintf(`request.userInfo.username == "system:serviceaccount:%s:%s"`,
+		utils.Namespace(), utils.EnoexecDaemonSet)
+
+	if len(vap.Spec.Validations) != 1 {
+		t.Fatalf("validations = %+v, want exactly one", vap.Spec.Validations)
+	}
+	validation := vap.Spec.Validations[0]
+	if validation.Expression != wantExpression {
+		t.Errorf("validations[0].expression = %q, want %q", validation.Expression, wantExpression)
+	}
+	if validation.Reason == nil || *validation.Reason != EnoexecEventCreator {
+		t.Errorf("validations[0].reason = %v, want %q", validation.Reason, EnoexecEventCreator)
+	}
+	if len(vap.Spec.AuditAnnotations) != 0 {
+		t.Errorf("auditAnnotations = %+v, want empty", vap.Spec.AuditAnnotations)
+	}
+}
+
+func TestBuildValidatingAdmissionPolicyBinding(t *testing.T) {
+	binding := buildValidatingAdmissionPolicyBinding()
+
+	if binding.Name != utils.EnoexecVAPName {
+		t.Errorf("name = %q, want %q", binding.Name, utils.EnoexecVAPName)
+	}
+	if binding.Spec.PolicyName != utils.EnoexecVAPName {
+		t.Errorf("policyName = %q, want %q", binding.Spec.PolicyName, utils.EnoexecVAPName)
+	}
+	if want := []admissionv1.ValidationAction{admissionv1.Deny}; !reflect.DeepEqual(binding.Spec.ValidationActions, want) {
+		t.Errorf("validationActions = %+v, want %+v", binding.Spec.ValidationActions, want)
+	}
+	// No namespaceSelector: the policy covers all namespaces; events created outside the
+	// operator namespace are already ignored by the handler.
+	if binding.Spec.MatchResources != nil {
+		t.Errorf("matchResources = %+v, want nil", binding.Spec.MatchResources)
+	}
+}

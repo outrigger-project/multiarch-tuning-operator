@@ -6,6 +6,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/util/intstr"
 
+	admissionv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -17,6 +18,10 @@ import (
 	"github.com/openshift/multiarch-tuning-operator/api/v1beta1"
 	"github.com/openshift/multiarch-tuning-operator/pkg/utils"
 )
+
+// EnoexecEventCreator is the validation reason reported when an enoexecevent create
+// does not come from the ENoExecEvent daemon service account.
+const EnoexecEventCreator metav1.StatusReason = "EnoexecEventCreator"
 
 func buildClusterRoleENoExecEventsController() *rbacv1.ClusterRole {
 	return buildClusterRole(utils.EnoexecControllerName, []rbacv1.PolicyRule{
@@ -257,6 +262,54 @@ func buildDeploymentENoExecEventHandler(logVerbosity int) *appsv1.Deployment {
 	d.Spec.Template.Spec.Containers[0].VolumeMounts = append(d.Spec.Template.Spec.Containers[0].VolumeMounts, additionalMounts...)
 
 	return d
+}
+
+// buildValidatingAdmissionPolicy restricts enoexecevents creation to the ENoExecEvent daemon
+// service account. UPDATE is deliberately not matched: the handler marks events as error
+// through updates as a different service account.
+func buildValidatingAdmissionPolicy() *admissionv1.ValidatingAdmissionPolicy {
+	return &admissionv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: utils.EnoexecVAPName,
+		},
+		Spec: admissionv1.ValidatingAdmissionPolicySpec{
+			MatchConstraints: &admissionv1.MatchResources{
+				ResourceRules: []admissionv1.NamedRuleWithOperations{
+					{
+						RuleWithOperations: admissionv1.RuleWithOperations{
+							Operations: []admissionv1.OperationType{admissionv1.Create},
+							Rule: admissionv1.Rule{
+								APIGroups: []string{v1beta1.GroupVersion.Group},
+								// All versions: a future version of the resource must not bypass the policy.
+								APIVersions: []string{"*"},
+								Resources:   []string{v1beta1.ENoExecEventResource},
+							},
+						},
+					},
+				},
+			},
+			Validations: []admissionv1.Validation{
+				{
+					Expression: fmt.Sprintf("request.userInfo.username == %q",
+						fmt.Sprintf("system:serviceaccount:%s:%s", utils.Namespace(), utils.EnoexecDaemonSet)),
+					Reason: utils.NewPtr(EnoexecEventCreator),
+				},
+			},
+			FailurePolicy: utils.NewPtr(admissionv1.Fail),
+		},
+	}
+}
+
+func buildValidatingAdmissionPolicyBinding() *admissionv1.ValidatingAdmissionPolicyBinding {
+	return &admissionv1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: utils.EnoexecVAPName,
+		},
+		Spec: admissionv1.ValidatingAdmissionPolicyBindingSpec{
+			PolicyName:        utils.EnoexecVAPName,
+			ValidationActions: []admissionv1.ValidationAction{admissionv1.Deny},
+		},
+	}
 }
 
 func buildExecFormatErrorAvailabilityAlertRule() *monitoringv1.PrometheusRule {
