@@ -895,7 +895,7 @@ var _ = Describe("internal/Controller/ClusterPodPlacementConfig/ClusterPodPlacem
 				ObjectMeta: metav1.ObjectMeta{Name: utils.EnoexecVAPName},
 			})).To(Succeed(), "failed to delete the ValidatingAdmissionPolicy")
 
-			// Shorter than the 5s progressing requeue: only the ownership watch can repair this fast.
+			// Shorter than the 5s progressing requeue: only the name-based watch can repair this fast.
 			Eventually(func(g Gomega) {
 				g.Expect(k8sClient.Get(ctx, crclient.ObjectKey{Name: utils.EnoexecVAPName},
 					&admissionv1.ValidatingAdmissionPolicy{})).To(Succeed(), "the ValidatingAdmissionPolicy should be recreated")
@@ -908,16 +908,20 @@ var _ = Describe("internal/Controller/ClusterPodPlacementConfig/ClusterPodPlacem
 			Expect(k8sClient.Create(ctx, builder.NewClusterPodPlacementConfig().WithName(common.SingletonResourceObjectName).
 				WithExecFormatErrorMonitor(true).Build())).To(Succeed(), "failed to create ClusterPodPlacementConfig")
 			validateReconcile(framework.MainPlugin, framework.ENoExecPlugin)
-			vap := &admissionv1.ValidatingAdmissionPolicy{}
 			Eventually(func(g Gomega) {
+				vap := &admissionv1.ValidatingAdmissionPolicy{}
 				g.Expect(k8sClient.Get(ctx, crclient.ObjectKey{Name: utils.EnoexecVAPName}, vap)).To(Succeed(), "the ValidatingAdmissionPolicy should exist")
 				g.Expect(vap.OwnerReferences).NotTo(BeEmpty(), "the ValidatingAdmissionPolicy should be owned by the ClusterPodPlacementConfig")
 			}).Should(Succeed())
 
 			By("Stripping the ownerReferences and weakening the failurePolicy out of band")
-			vap.ObjectMeta.OwnerReferences = nil
-			vap.Spec.FailurePolicy = utils.NewPtr(admissionv1.Ignore)
-			Expect(k8sClient.Update(ctx, vap)).To(Succeed(), "failed to weaken the ValidatingAdmissionPolicy")
+			Eventually(func(g Gomega) {
+				vap := &admissionv1.ValidatingAdmissionPolicy{}
+				g.Expect(k8sClient.Get(ctx, crclient.ObjectKey{Name: utils.EnoexecVAPName}, vap)).To(Succeed(), "failed to get the ValidatingAdmissionPolicy")
+				vap.ObjectMeta.OwnerReferences = nil
+				vap.Spec.FailurePolicy = utils.NewPtr(admissionv1.Ignore)
+				g.Expect(k8sClient.Update(ctx, vap)).To(Succeed(), "failed to weaken the ValidatingAdmissionPolicy")
+			}).Should(Succeed())
 
 			// Shorter than the 5s progressing requeue: only the name-based watch can repair this fast.
 			Eventually(func(g Gomega) {
