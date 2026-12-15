@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -32,18 +33,24 @@ func InstrumentTracing(rdb redis.UniversalClient, opts ...TracingOption) error {
 	case *redis.ClusterClient:
 		rdb.OnNewNode(func(rdb *redis.Client) {
 			opt := rdb.Options()
-			opts = addServerAttributes(opts, opt.Addr)
+			// Clone: the captured opts are shared by every node.
+			opts := addServerAttributes(slices.Clone(opts), opt.Addr)
 			connString := formatDBConnString(opt.Network, opt.Addr)
 			rdb.AddHook(newTracingHook(connString, opts...))
 		})
 		return nil
 	case *redis.Ring:
-		rdb.OnNewNode(func(rdb *redis.Client) {
+		instrument := func(rdb *redis.Client) {
 			opt := rdb.Options()
-			opts = addServerAttributes(opts, opt.Addr)
+			opts := addServerAttributes(slices.Clone(opts), opt.Addr)
 			connString := formatDBConnString(opt.Network, opt.Addr)
 			rdb.AddHook(newTracingHook(connString, opts...))
-		})
+		}
+		// NewRing creates the shards before OnNewNode can be called.
+		for _, shard := range rdb.GetShardClients() {
+			instrument(shard)
+		}
+		rdb.OnNewNode(instrument)
 		return nil
 	default:
 		return fmt.Errorf("redisotel: %T not supported", rdb)

@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/docker/go-metrics"
-	gorhandlers "github.com/gorilla/handlers"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -23,6 +22,7 @@ import (
 
 	"github.com/distribution/distribution/v3/configuration"
 	"github.com/distribution/distribution/v3/health"
+	"github.com/distribution/distribution/v3/internal/client/auth/challenge"
 	"github.com/distribution/distribution/v3/internal/dcontext"
 	"github.com/distribution/distribution/v3/registry/handlers"
 	"github.com/distribution/distribution/v3/registry/listener"
@@ -138,6 +138,10 @@ type Registry struct {
 
 // NewRegistry creates a new registry from a context and configuration struct.
 func NewRegistry(ctx context.Context, config *configuration.Configuration) (*Registry, error) {
+	if _, err := challenge.TrustedRealmOrigins(config.Proxy.RemoteURL, config.Proxy.TrustedRealms); err != nil {
+		return nil, err
+	}
+
 	var err error
 	ctx, err = configureLogging(ctx, config)
 	if err != nil {
@@ -153,7 +157,7 @@ func NewRegistry(ctx context.Context, config *configuration.Configuration) (*Reg
 	handler = health.Handler(handler)
 	handler = panicHandler(handler)
 	if !config.Log.AccessLog.Disabled {
-		handler = gorhandlers.CombinedLoggingHandler(os.Stdout, handler)
+		handler = accessLogHandler(os.Stdout, handler, config.Log.AccessLog.ProxyHeaders)
 	}
 
 	for _, applyHandlerMiddleware := range handlerMiddlewares {
@@ -167,8 +171,9 @@ func NewRegistry(ctx context.Context, config *configuration.Configuration) (*Reg
 	handler = otelHandler(handler)
 
 	server := &http.Server{
-		Handler:   handler,
-		Protocols: serverProtocols(config),
+		Handler:           handler,
+		Protocols:         serverProtocols(config),
+		ReadHeaderTimeout: 5 * time.Second,
 	}
 
 	return &Registry{
@@ -444,6 +449,9 @@ func panicHandler(handler http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if err := recover(); err != nil {
+				if err == http.ErrAbortHandler {
+					panic(err)
+				}
 				logrus.Panic(fmt.Sprintf("%v", err))
 			}
 		}()

@@ -19,7 +19,6 @@ import (
 	"github.com/distribution/distribution/v3/registry/storage"
 	"github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/distribution/reference"
-	"github.com/gorilla/handlers"
 	"github.com/opencontainers/go-digest"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"golang.org/x/sync/errgroup"
@@ -42,10 +41,9 @@ const (
 	numStorageTypes                        // 4
 )
 
-// manifestDispatcher takes the request context and builds the
-// appropriate handler for handling manifest requests.
-func manifestDispatcher(ctx *Context, r *http.Request) http.Handler {
-	manifestHandler := &manifestHandler{
+// manifestDispatcher handles http operations on image manifests.
+func manifestDispatcher(ctx *Context, r *http.Request, w http.ResponseWriter) {
+	imh := manifestHandler{
 		Context: ctx,
 	}
 	ref := getReference(ctx)
@@ -54,25 +52,36 @@ func manifestDispatcher(ctx *Context, r *http.Request) http.Handler {
 		if strings.ContainsRune(ref, ':') {
 			// Looks like a digest but failed to parse; reject rather than treating the malformed digest as a tag name.
 			ctx.Errors = append(ctx.Errors, errcode.ErrorCodeDigestInvalid.WithDetail(err))
-			return http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+			return
 		}
 		// We just have a tag
-		manifestHandler.Tag = ref
+		imh.Tag = ref
 	} else {
-		manifestHandler.Digest = dgst
+		imh.Digest = dgst
 	}
 
-	mhandler := handlers.MethodHandler{
-		http.MethodGet:  http.HandlerFunc(manifestHandler.GetManifest),
-		http.MethodHead: http.HandlerFunc(manifestHandler.GetManifest),
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		imh.GetManifest(w, r)
+	case http.MethodPut:
+		if ctx.readOnly {
+			writeMethodNotAllowed(w, r, allowGetHead)
+			return
+		}
+		imh.PutManifest(w, r)
+	case http.MethodDelete:
+		if ctx.readOnly {
+			writeMethodNotAllowed(w, r, allowGetHead)
+			return
+		}
+		imh.DeleteManifest(w, r)
+	default:
+		if ctx.readOnly {
+			writeMethodNotAllowed(w, r, allowGetHead)
+			return
+		}
+		writeMethodNotAllowed(w, r, allowManifest)
 	}
-
-	if !ctx.readOnly {
-		mhandler[http.MethodPut] = http.HandlerFunc(manifestHandler.PutManifest)
-		mhandler[http.MethodDelete] = http.HandlerFunc(manifestHandler.DeleteManifest)
-	}
-
-	return mhandler
 }
 
 // manifestHandler handles http operations on image manifests.
@@ -320,9 +329,10 @@ func (imh *manifestHandler) PutManifest(w http.ResponseWriter, r *http.Request) 
 				case distribution.ErrManifestUnverified:
 					imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestUnverified)
 				default:
-					if verificationError == digest.ErrDigestInvalidFormat {
+					switch verificationError {
+					case digest.ErrDigestInvalidFormat, digest.ErrDigestInvalidLength, digest.ErrDigestUnsupported:
 						imh.Errors = append(imh.Errors, errcode.ErrorCodeDigestInvalid)
-					} else {
+					default:
 						imh.Errors = append(imh.Errors, errcode.ErrorCodeUnknown, verificationError)
 					}
 				}
@@ -353,7 +363,7 @@ func (imh *manifestHandler) PutManifest(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	location, err := imh.urlBuilder.BuildManifestURL(ref)
+	location, err := imh.getURLBuilder(r).BuildManifestURL(ref)
 	if err != nil {
 		// NOTE(stevvooe): Given the behavior above, this absurdly unlikely to
 		// happen. We'll log the error here but proceed as if it worked. Worst
