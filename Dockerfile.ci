@@ -1,0 +1,15 @@
+# CI build_root image for OpenShift Prow (referenced by openshift/release).
+# Keep the go-toolset version in sync with ARG BUILD_IMAGE in Dockerfile.
+FROM registry.access.redhat.com/ubi9/go-toolset:1.26.10
+
+USER 0
+RUN if ! pkg-config --exists gpgme 2>/dev/null; then \
+        dnf install -y gpgme-devel && dnf clean all -y; \
+    fi
+
+# Prow clones sources under /go/src and runs builds as an arbitrary UID in gid 0.
+ENV GOPATH=/go
+ENV GOBIN=/go/bin
+ENV PATH=/go/bin:${PATH}
+RUN mkdir -p /go/src /go/bin /go/pkg && chmod -R g+rwX /go
+WORKDIR /go
