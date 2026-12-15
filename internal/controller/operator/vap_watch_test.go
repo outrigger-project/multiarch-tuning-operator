@@ -10,11 +10,14 @@ import (
 	. "github.com/onsi/gomega"
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	fakediscovery "k8s.io/client-go/discovery/fake"
 	fakeclientset "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -257,4 +260,21 @@ func TestVAPAvailableFunc_RequiresPolicyAndBinding(t *testing.T) {
 			g.Expect(available).To(Equal(tt.want))
 		})
 	}
+}
+
+// TestVAPAvailableFunc_PropagatesDiscoveryErrors guards the fail-open contract: only a NotFound discovery error
+// means "the API is not served". Any other discovery failure must be returned to the caller (and requeued) instead
+// of being silently treated as unavailable.
+func TestVAPAvailableFunc_PropagatesDiscoveryErrors(t *testing.T) {
+	g := NewWithT(t)
+	clientSet := fakeclientset.NewSimpleClientset()
+	clientSet.Discovery().(*fakediscovery.FakeDiscovery).PrependReactor("get", "resource",
+		func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewServiceUnavailable("discovery down")
+		})
+
+	available, err := vapResourcesAvailable(clientSet.Discovery())
+	g.Expect(err).To(HaveOccurred(), "a discovery failure must not be swallowed")
+	g.Expect(apierrors.IsServiceUnavailable(err)).To(BeTrue(), "the original discovery error must be propagated")
+	g.Expect(available).To(BeFalse(), "the policy must not be created while availability is unknown")
 }

@@ -903,6 +903,35 @@ var _ = Describe("internal/Controller/ClusterPodPlacementConfig/ClusterPodPlacem
 					&admissionv1.ValidatingAdmissionPolicyBinding{})).To(Succeed(), "the ValidatingAdmissionPolicyBinding should exist")
 			}).WithTimeout(2 * time.Second).Should(Succeed())
 		})
+		It("should repair the ValidatingAdmissionPolicy when its ownerReferences are stripped and its failurePolicy is weakened out of band", func() {
+			By("Creating the ClusterPodPlacementConfig with ExecFormatErrorMonitor enabled")
+			Expect(k8sClient.Create(ctx, builder.NewClusterPodPlacementConfig().WithName(common.SingletonResourceObjectName).
+				WithExecFormatErrorMonitor(true).Build())).To(Succeed(), "failed to create ClusterPodPlacementConfig")
+			validateReconcile(framework.MainPlugin, framework.ENoExecPlugin)
+			vap := &admissionv1.ValidatingAdmissionPolicy{}
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, crclient.ObjectKey{Name: utils.EnoexecVAPName}, vap)).To(Succeed(), "the ValidatingAdmissionPolicy should exist")
+				g.Expect(vap.OwnerReferences).NotTo(BeEmpty(), "the ValidatingAdmissionPolicy should be owned by the ClusterPodPlacementConfig")
+			}).Should(Succeed())
+
+			By("Stripping the ownerReferences and weakening the failurePolicy out of band")
+			vap.ObjectMeta.OwnerReferences = nil
+			vap.Spec.FailurePolicy = utils.NewPtr(admissionv1.Ignore)
+			Expect(k8sClient.Update(ctx, vap)).To(Succeed(), "failed to weaken the ValidatingAdmissionPolicy")
+
+			// Shorter than the 5s progressing requeue: only the name-based watch can repair this fast.
+			Eventually(func(g Gomega) {
+				repaired := &admissionv1.ValidatingAdmissionPolicy{}
+				g.Expect(k8sClient.Get(ctx, crclient.ObjectKey{Name: utils.EnoexecVAPName}, repaired)).To(Succeed(), "failed to get the ValidatingAdmissionPolicy")
+				g.Expect(repaired.Spec.FailurePolicy).NotTo(BeNil(), "failurePolicy should be set")
+				g.Expect(*repaired.Spec.FailurePolicy).To(Equal(admissionv1.Fail), "the policy must fail closed")
+				g.Expect(repaired.OwnerReferences).NotTo(BeEmpty(), "the ownerReferences should be restored")
+				g.Expect(repaired.OwnerReferences).To(ContainElement(SatisfyAll(
+					HaveField("Name", common.SingletonResourceObjectName),
+					HaveField("Kind", v1beta1.ClusterPodPlacementConfigKind),
+				)), "the ownerReferences should point to the ClusterPodPlacementConfig singleton")
+			}).WithTimeout(2 * time.Second).Should(Succeed())
+		})
 		It("should delete the ValidatingAdmissionPolicy and its binding when the plugin is disabled", func() {
 			By("Creating the ClusterPodPlacementConfig with ExecFormatErrorMonitor enabled")
 			Expect(k8sClient.Create(ctx, builder.NewClusterPodPlacementConfig().WithName(common.SingletonResourceObjectName).
