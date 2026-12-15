@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"sync"
 	"time"
@@ -1341,9 +1342,10 @@ func (r *ClusterPodPlacementConfigReconciler) isVAPAvailable(ctx context.Context
 	return vapAvailableFunc(ctx, r)
 }
 
-// ensureVAPWatch reports whether the ValidatingAdmissionPolicy API is available and, when it is, ensures that the
-// ownership watches on the policy and its binding are registered, so that an out-of-band deletion is repaired.
-// It returns true only when both are true, so that callers create the policy only when it is watched.
+// ensureVAPWatch reports whether the ValidatingAdmissionPolicy API is available and, when it is, ensures that
+// name-based watches on the policy and its binding are registered, so that an out-of-band deletion or an
+// ownerReferences tampering is repaired. It returns true only when both are true, so that callers create the
+// policy only when it is watched.
 func (r *ClusterPodPlacementConfigReconciler) ensureVAPWatch(ctx context.Context) (bool, error) {
 	available, err := r.isVAPAvailable(ctx)
 	if err != nil || !available {
@@ -1354,16 +1356,16 @@ func (r *ClusterPodPlacementConfigReconciler) ensureVAPWatch(ctx context.Context
 	r.watchesMu.Lock()
 	defer r.watchesMu.Unlock()
 	if !r.vapWatched {
-		// Registered lazily, like the monitoring watches: on clusters that do not serve the API, an ownership
-		// watch registered at startup would never sync.
-		if err := r.watchOwned(ctx, &admissionv1.ValidatingAdmissionPolicy{}); err != nil {
+		// Registered lazily, like the monitoring watches: on clusters that do not serve the API, a watch
+		// registered at startup would never sync.
+		if err := r.watchSingletonByName(ctx, &admissionv1.ValidatingAdmissionPolicy{}, utils.EnoexecVAPName); err != nil {
 			return false, fmt.Errorf("unable to watch ValidatingAdmissionPolicy objects: %w", err)
 		}
 		r.vapWatched = true
 		log.Info("Started watching the ValidatingAdmissionPolicy objects")
 	}
 	if !r.vapBindingWatched {
-		if err := r.watchOwned(ctx, &admissionv1.ValidatingAdmissionPolicyBinding{}); err != nil {
+		if err := r.watchSingletonByName(ctx, &admissionv1.ValidatingAdmissionPolicyBinding{}, utils.EnoexecVAPName); err != nil {
 			return false, fmt.Errorf("unable to watch ValidatingAdmissionPolicyBinding objects: %w", err)
 		}
 		r.vapBindingWatched = true
@@ -1372,22 +1374,17 @@ func (r *ClusterPodPlacementConfigReconciler) ensureVAPWatch(ctx context.Context
 	return true, nil
 }
 
-// monitoringWatchSyncTimeout bounds the time watchOwned waits for a newly registered watch to sync.
+// monitoringWatchSyncTimeout bounds the time watchSource waits for a newly registered watch to sync.
 // It is a variable so that tests can shorten it.
 var monitoringWatchSyncTimeout = 10 * time.Second
 
-// watchOwned registers, on the running controller, an ownership watch on the given object type.
-// watchOwned waits for the sync (bounded by monitoringWatchSyncTimeout), so that a watch that
-// cannot start is reported as an error and retried by the caller, instead of being considered
-// registered. On timeout, the watch is stopped.
-func (r *ClusterPodPlacementConfigReconciler) watchOwned(ctx context.Context, obj client.Object) error {
+// watchSource registers src on the running controller and waits for its sync (bounded by
+// monitoringWatchSyncTimeout), so that a watch that cannot start is reported as an error and retried by the
+// caller, instead of being considered registered. On timeout, the watch is stopped.
+func (r *ClusterPodPlacementConfigReconciler) watchSource(ctx context.Context, src source.SyncingSource) error {
 	if r.controller == nil {
 		return errors.New("the controller is not set up: SetupWithManager must be called first")
 	}
-	src := source.Kind(r.cache, obj,
-		handler.EnqueueRequestForOwner(r.Scheme, r.RESTMapper(), &multiarchv1beta1.ClusterPodPlacementConfig{},
-			handler.OnlyControllerOwner()),
-		predicate.GenerationChangedPredicate{})
 	if err := r.controller.Watch(src); err != nil {
 		return err
 	}
@@ -1399,6 +1396,44 @@ func (r *ClusterPodPlacementConfigReconciler) watchOwned(ctx context.Context, ob
 	// WaitForSync returns nil, without the watch having synced
 	// when ctx is cancelled (e.g., on shutdown).
 	return ctx.Err()
+}
+
+// watchOwned registers, on the running controller, an ownership watch on the given object type.
+func (r *ClusterPodPlacementConfigReconciler) watchOwned(ctx context.Context, obj client.Object) error {
+	src := source.Kind(r.cache, obj,
+		handler.EnqueueRequestForOwner(r.Scheme, r.RESTMapper(), &multiarchv1beta1.ClusterPodPlacementConfig{},
+			handler.OnlyControllerOwner()),
+		predicate.GenerationChangedPredicate{})
+	return r.watchSource(ctx, src)
+}
+
+// watchSingletonByName registers, on the running controller, a watch on the given object type that enqueues the
+// ClusterPodPlacementConfig singleton whenever the object with the given name changes. Unlike watchOwned, the
+// mapping does not depend on ownerReferences, so stripping them cannot detach the watch. Updates are delivered
+// when the generation changes (spec tampering) or the ownerReferences change (metadata-only tampering), so that
+// status/resourceVersion-only churn does not trigger a reconcile.
+func (r *ClusterPodPlacementConfigReconciler) watchSingletonByName(ctx context.Context, obj client.Object, name string) error {
+	singletonRequest := []reconcile.Request{{
+		NamespacedName: types.NamespacedName{Name: common.SingletonResourceObjectName},
+	}}
+	src := source.Kind(r.cache, obj,
+		handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
+			if o.GetName() != name {
+				return nil
+			}
+			return singletonRequest
+		}),
+		predicate.Funcs{
+			CreateFunc:  func(e event.CreateEvent) bool { return e.Object.GetName() == name },
+			DeleteFunc:  func(e event.DeleteEvent) bool { return e.Object.GetName() == name },
+			GenericFunc: func(e event.GenericEvent) bool { return e.Object.GetName() == name },
+			UpdateFunc: func(e event.UpdateEvent) bool {
+				return e.ObjectNew.GetName() == name &&
+					(e.ObjectNew.GetGeneration() != e.ObjectOld.GetGeneration() ||
+						!reflect.DeepEqual(e.ObjectOld.GetOwnerReferences(), e.ObjectNew.GetOwnerReferences()))
+			},
+		})
+	return r.watchSource(ctx, src)
 }
 
 // ensureMonitoring reports whether the monitoring APIs are available and, when they are, ensures that the ownership
