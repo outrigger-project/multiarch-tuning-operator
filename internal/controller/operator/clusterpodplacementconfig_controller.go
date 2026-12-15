@@ -815,6 +815,16 @@ func (r *ClusterPodPlacementConfigReconciler) reconcile(ctx context.Context, clu
 		vapAvailable, vapErr = r.ensureVAPWatch(ctx)
 		if vapErr != nil {
 			log.Error(vapErr, "Unable to ensure the ValidatingAdmissionPolicy watch. The ENoExecEvent policy will not be reconciled until it succeeds")
+			if r.Recorder != nil {
+				r.Recorder.Warningf("ValidatingAdmissionPolicyWatchFailed",
+					"Unable to ensure ValidatingAdmissionPolicy watch; ENoExecEvent creation restriction is not reconciled: %v", vapErr)
+			}
+		}
+		if vapErr == nil && !vapAvailable {
+			if r.Recorder != nil {
+				r.Recorder.Warningf("ValidatingAdmissionPolicyUnavailable",
+					"ValidatingAdmissionPolicy API is not served; skipping ENoExecEvent creation restriction")
+			}
 		}
 		execFormatErrorObjects, err = r.buildENoExecEventObjects(ctx, clusterPodPlacementConfig, monitoringAvailable, vapAvailable)
 		if err != nil {

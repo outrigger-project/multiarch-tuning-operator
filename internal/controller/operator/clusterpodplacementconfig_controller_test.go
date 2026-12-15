@@ -835,6 +835,9 @@ var _ = Describe("internal/Controller/ClusterPodPlacementConfig/ClusterPodPlacem
 			// The operand still reconciles on clusters without the API: only the policy is skipped.
 			validateReconcile(framework.MainPlugin, framework.ENoExecPlugin)
 
+			By("Verifying a Warning event reports that the policy is not enforced")
+			expectWarningEvent("ValidatingAdmissionPolicyUnavailable")
+
 			Consistently(func(g Gomega) {
 				g.Expect(errors.IsNotFound(k8sClient.Get(ctx, crclient.ObjectKey{Name: utils.EnoexecVAPName},
 					&admissionv1.ValidatingAdmissionPolicy{}))).To(BeTrue(), "the ValidatingAdmissionPolicy should not exist")
@@ -854,6 +857,10 @@ var _ = Describe("internal/Controller/ClusterPodPlacementConfig/ClusterPodPlacem
 			// The check error is returned to reconcile() so the request is retried; the core operand and the rest
 			// of the plugin are still applied, only the policy is skipped.
 			validateReconcile(framework.MainPlugin, framework.ENoExecPlugin)
+
+			By("Verifying a Warning event reports that the watch could not be ensured")
+			expectWarningEvent("ValidatingAdmissionPolicyWatchFailed")
+
 			Consistently(func(g Gomega) {
 				g.Expect(errors.IsNotFound(k8sClient.Get(ctx, crclient.ObjectKey{Name: utils.EnoexecVAPName},
 					&admissionv1.ValidatingAdmissionPolicy{}))).To(BeTrue(), "the policy should not exist while the check fails")
@@ -1426,4 +1433,18 @@ func validateReconcile(pluginObjectsSet ...framework.PluginObjectsSet) {
 	}
 	Eventually(framework.ValidateCreation(k8sClient, ctx, pluginObjectsSet...)).Should(Succeed(), "the ClusterPodPlacementConfig should be created")
 	By("The ClusterPodPlacementConfig is ready")
+}
+
+// expectWarningEvent waits for the operator's KubeRecorder to record a Warning event with the given reason.
+// The suite's recorder targets the operator namespace, so its events are listed there.
+func expectWarningEvent(reason string) {
+	Eventually(func(g Gomega) {
+		eventList := &corev1.EventList{}
+		g.Expect(k8sClient.List(ctx, eventList, crclient.InNamespace(utils.Namespace()))).To(Succeed(),
+			"failed to list the events in namespace "+utils.Namespace())
+		g.Expect(eventList.Items).To(ContainElement(SatisfyAll(
+			HaveField("Type", corev1.EventTypeWarning),
+			HaveField("Reason", reason),
+		)), "a Warning event with reason %q should be recorded", reason)
+	}).Should(Succeed())
 }
