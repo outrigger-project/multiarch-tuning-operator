@@ -5,6 +5,11 @@ FROM ${BUILD_IMAGE} as builder
 ARG TARGETOS
 ARG TARGETARCH
 
+# Strict FIPS runtime mode, matching the downstream build. The certified FIPS 140 module itself
+# is compiled in by go-toolset (GOFIPS140=certified); this flag selects the strict runtime
+# experiment, recorded as X:strictfipsruntime in the binaries' build info.
+ENV GOEXPERIMENT=strictfipsruntime
+
 # Switch to root to install gpgme-devel, which is required for CGO compilation of the
 # containers/image library used for registry authentication and image inspection.
 # This only affects the builder stage (used during compilation) and does not impact the
