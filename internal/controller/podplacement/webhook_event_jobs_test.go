@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -46,7 +47,11 @@ func eventJobWebhookWithContext(t *testing.T, ctx context.Context, handler http.
 }
 
 func eventJobPod() *corev1.Pod {
-	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "test-ns"}}
+	return eventJobPodNamed("pod")
+}
+
+func eventJobPodNamed(name string) *corev1.Pod {
+	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "test-ns"}}
 }
 
 func awaitJobSignal(t *testing.T, signal <-chan struct{}) {
@@ -142,9 +147,11 @@ func TestWebhookEventJobsTimeoutCancelsAPIRead(t *testing.T) {
 func TestWebhookEventJobsTimeoutCancelsBackoff(t *testing.T) {
 	started := make(chan struct{})
 	var once sync.Once
-	var calls atomic.Int32
+	var lateCalls atomic.Int32
 	wh := eventJobWebhook(t, func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
+		if strings.HasSuffix(r.URL.Path, "/pod-after-shutdown") {
+			lateCalls.Add(1)
+		}
 		once.Do(func() { close(started) })
 		http.Error(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}`, http.StatusNotFound)
 	})
@@ -153,9 +160,8 @@ func TestWebhookEventJobsTimeoutCancelsBackoff(t *testing.T) {
 	if err := wh.ShutdownEventJobs(10 * time.Millisecond); err == nil {
 		t.Fatal("expected drain timeout")
 	}
-	before := calls.Load()
-	wh.delayedSchedulingGatedEvent(t.Context(), eventJobPod())
-	if calls.Load() != before {
+	wh.delayedSchedulingGatedEvent(t.Context(), eventJobPodNamed("pod-after-shutdown"))
+	if lateCalls.Load() != 0 {
 		t.Fatal("new job admitted after shutdown")
 	}
 }
@@ -172,9 +178,11 @@ func TestWebhookEventJobsRejectedSubmission(t *testing.T) {
 }
 
 func TestWebhookEventJobsAdmissionShutdownRace(t *testing.T) {
-	var calls atomic.Int32
+	var lateCalls atomic.Int32
 	wh := eventJobWebhook(t, func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
+		if strings.HasSuffix(r.URL.Path, "/pod-after-shutdown") {
+			lateCalls.Add(1)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprint(w, `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod","namespace":"test-ns","uid":"persisted-uid"}}`)
 	})
@@ -186,9 +194,8 @@ func TestWebhookEventJobsAdmissionShutdownRace(t *testing.T) {
 		t.Fatal(err)
 	}
 	submitters.Wait()
-	before := calls.Load()
-	wh.delayedSchedulingGatedEvent(t.Context(), eventJobPod())
-	if calls.Load() != before {
+	wh.delayedSchedulingGatedEvent(t.Context(), eventJobPodNamed("pod-after-shutdown"))
+	if lateCalls.Load() != 0 {
 		t.Fatal("late submission reached API")
 	}
 }
