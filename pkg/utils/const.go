@@ -124,6 +124,7 @@ const (
 	UnknownContainer             = "unknown-container" // Used when the container name is not known or not provided
 	EnoexecControllerName        = "enoexec-event-handler-controller"
 	EnoexecDaemonSet             = "enoexec-event-daemon"
+	EnoexecVAPName               = "multiarch-enoexecevent-restricted"
 )
 
 func AllSupportedArchitecturesSet() sets.Set[string] {

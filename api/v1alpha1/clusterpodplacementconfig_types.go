@@ -48,6 +48,12 @@ type ClusterPodPlacementConfigStatus struct {
 // ClusterPodPlacementConfig defines the configuration for the architecture aware pod placement operand.
 // Users can only deploy a single object named "cluster".
 // Creating the object enables the operand.
+//
+// SECURITY: The Cluster scope of this resource is an authorization boundary.
+// The CPPC drives the operand MutatingWebhookConfiguration namespaceSelector and the
+// cluster-wide operand ClusterRoles, so it must never become Namespaced: namespace-scoped
+// edit must not be able to modify it.
+//
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:path=clusterpodplacementconfigs,scope=Cluster

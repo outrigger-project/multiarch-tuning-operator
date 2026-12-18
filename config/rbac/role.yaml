@@ -73,14 +73,6 @@ rules:
   - get
 - apiGroups:
   - admissionregistration.k8s.io
-  resources:
-  - mutatingwebhookconfigurations
-  verbs:
-  - create
-  - list
-  - watch
-- apiGroups:
-  - admissionregistration.k8s.io
   resourceNames:
   - pod-placement-mutating-webhook-configuration
   resources:
@@ -93,9 +85,31 @@ rules:
 - apiGroups:
   - admissionregistration.k8s.io
   resources:
+  - mutatingwebhookconfigurations
+  - validatingadmissionpolicies
+  - validatingadmissionpolicybindings
+  verbs:
+  - create
+  - list
+  - watch
+- apiGroups:
+  - admissionregistration.k8s.io
+  resources:
   - mutatingwebhookconfigurations/status
   verbs:
   - get
+- apiGroups:
+  - admissionregistration.k8s.io
+  resourceNames:
+  - multiarch-enoexecevent-restricted
+  resources:
+  - validatingadmissionpolicies
+  - validatingadmissionpolicybindings
+  verbs:
+  - delete
+  - get
+  - patch
+  - update
 - apiGroups:
   - apps
   resources:

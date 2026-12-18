@@ -138,6 +138,11 @@ spec:
         ClusterPodPlacementConfig defines the configuration for the architecture aware pod placement operand.
         Users can only deploy a single object named "cluster".
         Creating the object enables the operand.
+
+        SECURITY: The Cluster scope of this resource is an authorization boundary.
+        The CPPC drives the operand MutatingWebhookConfiguration namespaceSelector and the
+        cluster-wide operand ClusterRoles, so it must never become Namespaced: namespace-scoped
+        edit must not be able to modify it.
       displayName: Cluster Pod Placement Config
       kind: ClusterPodPlacementConfig
       name: clusterpodplacementconfigs.multiarch.openshift.io
@@ -146,6 +151,11 @@ spec:
         ClusterPodPlacementConfig defines the configuration for the architecture aware pod placement operand.
         Users can only deploy a single object named "cluster".
         Creating the object enables the operand.
+
+        SECURITY: The Cluster scope of this resource is an authorization boundary.
+        The CPPC drives the operand MutatingWebhookConfiguration namespaceSelector and the
+        cluster-wide operand ClusterRoles, so it must never become Namespaced: namespace-scoped
+        edit must not be able to modify it.
       displayName: Cluster Pod Placement Config
       kind: ClusterPodPlacementConfig
       name: clusterpodplacementconfigs.multiarch.openshift.io
@@ -254,14 +264,6 @@ spec:
           - get
         - apiGroups:
           - admissionregistration.k8s.io
-          resources:
-          - mutatingwebhookconfigurations
-          verbs:
-          - create
-          - list
-          - watch
-        - apiGroups:
-          - admissionregistration.k8s.io
           resourceNames:
           - pod-placement-mutating-webhook-configuration
           resources:
@@ -274,9 +276,31 @@ spec:
         - apiGroups:
           - admissionregistration.k8s.io
           resources:
+          - mutatingwebhookconfigurations
+          - validatingadmissionpolicies
+          - validatingadmissionpolicybindings
+          verbs:
+          - create
+          - list
+          - watch
+        - apiGroups:
+          - admissionregistration.k8s.io
+          resources:
           - mutatingwebhookconfigurations/status
           verbs:
           - get
+        - apiGroups:
+          - admissionregistration.k8s.io
+          resourceNames:
+          - multiarch-enoexecevent-restricted
+          resources:
+          - validatingadmissionpolicies
+          - validatingadmissionpolicybindings
+          verbs:
+          - delete
+          - get
+          - patch
+          - update
         - apiGroups:
           - apps
           resources:
