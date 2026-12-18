@@ -109,8 +109,8 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 	}
 
 	// Register the handler dispatchers.
-	app.register(v2.RouteNameBase, func(ctx *Context, r *http.Request) http.Handler {
-		return http.HandlerFunc(apiBase)
+	app.register(v2.RouteNameBase, func(_ *Context, r *http.Request, w http.ResponseWriter) {
+		apiBase(w, r)
 	})
 	app.register(v2.RouteNameManifest, manifestDispatcher)
 	app.register(v2.RouteNameCatalog, catalogDispatcher)
@@ -519,6 +519,10 @@ func (app *App) configureEvents(configuration *configuration.Configuration) {
 		sinks = append(sinks, endpoint)
 	}
 
+	if len(sinks) == 0 {
+		return
+	}
+
 	// NOTE(stevvooe): Moving to a new queuing implementation is as easy as
 	// replacing broadcaster with a rabbitmq implementation. It's recommended
 	// that the registry instances also act as the workers to keep deployment
@@ -704,11 +708,8 @@ func (app *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	app.router.ServeHTTP(w, r)
 }
 
-// dispatchFunc takes a context and request and returns a constructed handler
-// for the route. The dispatcher will use this to dynamically create request
-// specific handlers for each endpoint without creating a new router for each
-// request.
-type dispatchFunc func(ctx *Context, r *http.Request) http.Handler
+// dispatchFunc handles a routed request using the prepared request context.
+type dispatchFunc func(ctx *Context, r *http.Request, w http.ResponseWriter)
 
 // TODO(stevvooe): dispatchers should probably have some validation error
 // chain with proper error reporting.
@@ -725,7 +726,13 @@ func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
 
 		context := app.context(w, r)
 
+		formOnEntry := r.MultipartForm
 		defer func() {
+			// net/http cannot clean up a form parsed on our request copy.
+			if form := r.MultipartForm; form != nil && form != formOnEntry {
+				_ = form.RemoveAll()
+			}
+
 			// Automated error response handling here. Handlers may return their
 			// own errors if they need different behavior (such as range errors
 			// for layer upload).
@@ -752,13 +759,10 @@ func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
 			nameRef, err := reference.WithName(getName(context))
 			if err != nil {
 				dcontext.GetLogger(context).Errorf("error parsing reference from context: %v", err)
-				context.Errors = append(context.Errors, distribution.ErrRepositoryNameInvalid{
+				context.Errors = append(context.Errors, errcode.ErrorCodeNameInvalid.WithDetail(distribution.ErrRepositoryNameInvalid{
 					Name:   getName(context),
 					Reason: err,
-				})
-				if err := errcode.ServeJSON(w, context.Errors); err != nil {
-					dcontext.GetLogger(context).Errorf("error serving error json: %v (from %v)", err, context.Errors)
-				}
+				}))
 				return
 			}
 			repository, err := app.registry.Repository(context, nameRef)
@@ -772,33 +776,32 @@ func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
 					context.Errors = append(context.Errors, errcode.ErrorCodeNameInvalid.WithDetail(err))
 				case errcode.Error:
 					context.Errors = append(context.Errors, err)
-				}
-
-				if err := errcode.ServeJSON(w, context.Errors); err != nil {
-					dcontext.GetLogger(context).Errorf("error serving error json: %v (from %v)", err, context.Errors)
+				default:
+					context.Errors = append(context.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
 				}
 				return
 			}
 
-			// assign and decorate the authorized repository with an event bridge.
-			context.Repository, context.RepositoryRemover = notifications.Listen(
-				repository,
-				context.App.repoRemover,
-				app.eventBridge(context, r))
+			if app.events.sink != nil {
+				// assign and decorate the authorized repository with an event bridge.
+				context.Repository, context.RepositoryRemover = notifications.Listen(
+					repository,
+					context.App.repoRemover,
+					app.eventBridge(context, r))
+			} else {
+				context.Repository = repository
+				context.RepositoryRemover = context.App.repoRemover
+			}
 
 			context.Repository, err = applyRepoMiddleware(app, context.Repository, app.Config.Middleware["repository"])
 			if err != nil {
 				dcontext.GetLogger(context).Errorf("error initializing repository middleware: %v", err)
 				context.Errors = append(context.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
-
-				if err := errcode.ServeJSON(w, context.Errors); err != nil {
-					dcontext.GetLogger(context).Errorf("error serving error json: %v (from %v)", err, context.Errors)
-				}
 				return
 			}
 		}
 
-		dispatch(context, r).ServeHTTP(w, r)
+		dispatch(context, r, w)
 	})
 }
 
@@ -851,21 +854,10 @@ func (app *App) context(w http.ResponseWriter, r *http.Request) *Context {
 		"vars.digest",
 		"vars.uuid"))
 
-	context := &Context{
+	return &Context{
 		App:     app,
 		Context: ctx,
 	}
-
-	if app.httpHost.Scheme != "" && app.httpHost.Host != "" {
-		// A "host" item in the configuration takes precedence over
-		// X-Forwarded-Proto and X-Forwarded-Host headers, and the
-		// hostname in the request.
-		context.urlBuilder = v2.NewURLBuilder(&app.httpHost, false)
-	} else {
-		context.urlBuilder = v2.NewURLBuilderFromRequest(r, app.Config.HTTP.RelativeURLs)
-	}
-
-	return context
 }
 
 // authorized checks if the request can proceed with access to the requested
@@ -883,7 +875,7 @@ func (app *App) authorized(w http.ResponseWriter, r *http.Request, context *Cont
 
 	if repo != "" {
 		accessRecords = appendAccessRecords(accessRecords, r.Method, repo)
-		if fromRepo := r.FormValue("from"); fromRepo != "" {
+		if fromRepo := r.URL.Query().Get("from"); fromRepo != "" {
 			// mounting a blob from one repository to another requires pull (GET)
 			// access to the source repository.
 			accessRecords = appendAccessRecords(accessRecords, http.MethodGet, fromRepo)
@@ -949,7 +941,7 @@ func (app *App) eventBridge(ctx *Context, r *http.Request) notifications.Listene
 	}
 	request := notifications.NewRequestRecord(dcontext.GetRequestID(ctx), r)
 
-	return notifications.NewBridge(ctx.urlBuilder, app.events.source, actor, request, app.events.sink, app.Config.Notifications.EventConfig.IncludeReferences)
+	return notifications.NewBridge(ctx.getURLBuilder(r), app.events.source, actor, request, app.events.sink, app.Config.Notifications.EventConfig.IncludeReferences)
 }
 
 // nameRequired returns true if the route requires a name.

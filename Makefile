@@ -87,9 +87,9 @@ OPM_VERSION ?= v1.55.0
 ENVTEST_VERSION := $(shell go list -m -f "{{ .Version }}" sigs.k8s.io/controller-runtime | awk -F'[v.]' '{printf "release-%d.%d", $$2, $$3}')
 ENVTEST_K8S_VERSION := $(shell go list -m -f "{{ .Version }}" k8s.io/api | awk -F'[v.]' '{printf "1.%d", $$3}')
 # https://github.com/golangci/golangci-lint/releases
-GOLINT_VERSION = v2.12.2
+GOLINT_VERSION = v2.15.0
 
-BUILD_IMAGE ?= registry.access.redhat.com/ubi9/go-toolset:1.26
+BUILD_IMAGE ?= registry.access.redhat.com/ubi9/go-toolset:1.27
 # RUNTIME_IMAGE is the base of the runtime image (no package manager). The runtime packages are installed
 # into it by dnf running in RUNTIME_TOOLS_IMAGE, from RUNTIME_TOOLS_IMAGE's repositories; the tools image is
 # not shipped, but it must match RUNTIME_IMAGE's distribution.
