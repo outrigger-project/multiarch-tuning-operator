@@ -78,6 +78,10 @@ func ApplyResource(ctx context.Context, clientSet *kubernetes.Clientset, client 
 	case *admissionv1.MutatingWebhookConfiguration:
 		return resourceapply.ApplyMutatingWebhookConfigurationImproved(ctx, clientSet.AdmissionregistrationV1(),
 			recorder, t, resourceCache)
+	case *admissionv1.ValidatingAdmissionPolicy:
+		return resourceapply.ApplyValidatingAdmissionPolicyV1(ctx, clientSet.AdmissionregistrationV1(), recorder, t, resourceCache)
+	case *admissionv1.ValidatingAdmissionPolicyBinding:
+		return resourceapply.ApplyValidatingAdmissionPolicyBindingV1(ctx, clientSet.AdmissionregistrationV1(), recorder, t, resourceCache)
 	case *rbacv1.Role:
 		return resourceapply.ApplyRole(ctx, clientSet.RbacV1(), recorder, t)
 	case *rbacv1.RoleBinding:

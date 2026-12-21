@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"sync"
 	"time"
@@ -34,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	errorutils "k8s.io/apimachinery/pkg/util/errors"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
@@ -77,11 +79,13 @@ type ClusterPodPlacementConfigReconciler struct {
 	controller controller.Controller
 	cache      cache.Cache
 
-	// monitoringWatchesMu guards serviceMonitorsWatched and prometheusRulesWatched
-	// which record whether the ownership watch on the corresponding monitoring resource is registered.
-	monitoringWatchesMu    sync.Mutex
+	// watchesMu serializes the registration of the optional ownership watches (ServiceMonitor,
+	// PrometheusRule, ValidatingAdmissionPolicy and its binding).
+	watchesMu              sync.Mutex
 	serviceMonitorsWatched bool
 	prometheusRulesWatched bool
+	vapWatched             bool
+	vapBindingWatched      bool
 }
 
 const (
@@ -143,6 +147,10 @@ const (
 //+kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=mutatingwebhookconfigurations,verbs=create;list;watch
 //+kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=mutatingwebhookconfigurations,resourceNames=pod-placement-mutating-webhook-configuration,verbs=get;update;patch;delete
 //+kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=mutatingwebhookconfigurations/status,verbs=get
+
+// Same scoping for the ENoExecEvent ValidatingAdmissionPolicy and its binding.
+//+kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,verbs=create;list;watch
+//+kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,resourceNames=multiarch-enoexecevent-restricted,verbs=get;update;patch;delete
 
 //+kubebuilder:rbac:groups=core,resources=namespaces,verbs=get;update
 //+kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;update;patch
@@ -640,6 +648,16 @@ func (r *ClusterPodPlacementConfigReconciler) handleEnoexecDelete(ctx context.Co
 			NamespacedTypedClient: r.ClientSet.AppsV1().DaemonSets(utils.Namespace()),
 			ObjName:               utils.EnoexecDaemonSet,
 		},
+		// Cluster-scoped: the owner reference GC does not fire when the plugin is disabled.
+		// The binding is deleted before the policy it references.
+		{
+			NamespacedTypedClient: r.ClientSet.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings(),
+			ObjName:               utils.EnoexecVAPName,
+		},
+		{
+			NamespacedTypedClient: r.ClientSet.AdmissionregistrationV1().ValidatingAdmissionPolicies(),
+			ObjName:               utils.EnoexecVAPName,
+		},
 	}
 	log.Info("Deleting the DaemonSet ENoExecEvent resources")
 	if err := utils.DeleteResources(ctx, daemonSetRelatedObjsToDelete); err != nil {
@@ -789,8 +807,26 @@ func (r *ClusterPodPlacementConfigReconciler) reconcile(ctx context.Context, clu
 	}
 
 	execFormatErrorObjects := []client.Object{}
+	var vapErr error
 	if clusterPodPlacementConfig.PluginsEnabled(common.ExecFormatErrorMonitorPluginName) {
-		execFormatErrorObjects, err = r.buildENoExecEventObjects(ctx, clusterPodPlacementConfig, monitoringAvailable)
+		// The ValidatingAdmissionPolicy API is not served before Kubernetes 1.30: skip the policy there rather
+		// than failing the reconcile. The policy is optional, like the monitoring resources.
+		var vapAvailable bool
+		vapAvailable, vapErr = r.ensureVAPWatch(ctx)
+		if vapErr != nil {
+			log.Error(vapErr, "Unable to ensure the ValidatingAdmissionPolicy watch. The ENoExecEvent policy will not be reconciled until it succeeds")
+			if r.Recorder != nil {
+				r.Recorder.Warningf("ValidatingAdmissionPolicyWatchFailed",
+					"Unable to ensure ValidatingAdmissionPolicy watch; ENoExecEvent creation restriction is not reconciled: %v", vapErr)
+			}
+		}
+		if vapErr == nil && !vapAvailable {
+			if r.Recorder != nil {
+				r.Recorder.Warningf("ValidatingAdmissionPolicyUnavailable",
+					"ValidatingAdmissionPolicy API is not served; skipping ENoExecEvent creation restriction")
+			}
+		}
+		execFormatErrorObjects, err = r.buildENoExecEventObjects(ctx, clusterPodPlacementConfig, monitoringAvailable, vapAvailable)
 		if err != nil {
 			return err
 		}
@@ -869,7 +905,7 @@ func (r *ClusterPodPlacementConfigReconciler) reconcile(ctx context.Context, clu
 
 	if err := utils.ApplyResources(ctx, r.ClientSet, r.DynamicClient, r.Recorder, objects); err != nil {
 		log.Error(err, "Unable to apply resources")
-		return mergeWithStatusErr(r.updateStatus(ctx, clusterPodPlacementConfig), err, monitoringErr)
+		return mergeWithStatusErr(r.updateStatus(ctx, clusterPodPlacementConfig), err, monitoringErr, vapErr)
 	}
 
 	// When the ENoExecEvent plugin is disabled, its resources are cleaned up only after the core operand is applied,
@@ -890,8 +926,8 @@ func (r *ClusterPodPlacementConfigReconciler) reconcile(ctx context.Context, clu
 		return newRequeueAfterError(5*time.Second, "waiting for enoexec SA imagePullSecrets before creating DaemonSet")
 	}
 
-	if monitoringErr != nil || enoexecCleanupErr != nil {
-		return mergeWithStatusErr(r.updateStatus(ctx, clusterPodPlacementConfig), monitoringErr, enoexecCleanupErr)
+	if monitoringErr != nil || vapErr != nil || enoexecCleanupErr != nil {
+		return mergeWithStatusErr(r.updateStatus(ctx, clusterPodPlacementConfig), monitoringErr, vapErr, enoexecCleanupErr)
 	}
 	return r.updateStatus(ctx, clusterPodPlacementConfig)
 }
@@ -977,8 +1013,9 @@ func (r *ClusterPodPlacementConfigReconciler) buildPodPlacementConfigObjects(clu
 
 // buildENoExecEventObjects builds the ENoExecEvent plugin resources (ServiceAccounts, RBAC, Deployment, ServiceMonitors)
 // excluding the DaemonSet, which is conditionally appended in reconcile() based on SA readiness.
+// The ValidatingAdmissionPolicy and its binding are included only when the API is available.
 func (r *ClusterPodPlacementConfigReconciler) buildENoExecEventObjects(ctx context.Context, clusterPodPlacementConfig *multiarchv1beta1.ClusterPodPlacementConfig,
-	monitoringAvailable bool) ([]client.Object, error) {
+	monitoringAvailable bool, vapAvailable bool) ([]client.Object, error) {
 	log := ctrllog.FromContext(ctx)
 	logVerbosityLevel := clusterPodPlacementConfig.Spec.LogVerbosity.ToZapLevelInt()
 
@@ -1066,6 +1103,11 @@ func (r *ClusterPodPlacementConfigReconciler) buildENoExecEventObjects(ctx conte
 		)
 	} else {
 		log.V(1).Info("servicemonitors.monitoring.coreos.com or prometheusrules.monitoring.coreos.com is not available or availability could not be determined. Skipping the creation of the monitoring resources")
+	}
+	if vapAvailable {
+		objects = append(objects, buildValidatingAdmissionPolicy(), buildValidatingAdmissionPolicyBinding())
+	} else {
+		log.V(1).Info("validatingadmissionpolicies.admissionregistration.k8s.io is not available or availability could not be determined. Skipping the creation of the ENoExecEvent ValidatingAdmissionPolicy")
 	}
 	return objects, nil
 }
@@ -1274,22 +1316,85 @@ func (r *ClusterPodPlacementConfigReconciler) isMonitoringAvailable(ctx context.
 	return monitoringAvailableFunc(ctx, r)
 }
 
-// monitoringWatchSyncTimeout bounds the time watchOwned waits for a newly registered watch to sync.
+// vapAvailableFunc wraps the logic to check the ValidatingAdmissionPolicy API availability.
+// Both validatingadmissionpolicies and validatingadmissionpolicybindings are required, as the reconciler creates
+// and watches both: a policy without its binding enforces nothing.
+// The API is only served by clusters running Kubernetes 1.30 or later: on older clusters the
+// ENoExecEvent policy is skipped and the operand keeps working. It is a variable so that tests can replace it.
+// It queries discovery rather than utils.IsResourceAvailable because that helper always lists in a
+// namespace, and an empty list on a cluster-scoped resource reads as "not served".
+var vapAvailableFunc = func(ctx context.Context, r *ClusterPodPlacementConfigReconciler) (bool, error) {
+	return vapResourcesAvailable(r.ClientSet.Discovery())
+}
+
+// vapResourcesAvailable reports whether the discovery client serves both ValidatingAdmissionPolicy resources.
+func vapResourcesAvailable(discoveryClient discovery.DiscoveryInterface) (bool, error) {
+	resources, err := discoveryClient.ServerResourcesForGroupVersion(admissionv1.SchemeGroupVersion.String())
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, required := range []string{"validatingadmissionpolicies", "validatingadmissionpolicybindings"} {
+		served := slices.ContainsFunc(resources.APIResources, func(resource metav1.APIResource) bool {
+			return resource.Name == required
+		})
+		if !served {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// isVAPAvailable reports whether both validatingadmissionpolicies and validatingadmissionpolicybindings are served.
+func (r *ClusterPodPlacementConfigReconciler) isVAPAvailable(ctx context.Context) (bool, error) {
+	return vapAvailableFunc(ctx, r)
+}
+
+// ensureVAPWatch reports whether the ValidatingAdmissionPolicy API is available and, when it is, ensures that
+// name-based watches on the policy and its binding are registered, so that an out-of-band deletion or an
+// ownerReferences tampering is repaired. It returns true only when both are true, so that callers create the
+// policy only when it is watched.
+func (r *ClusterPodPlacementConfigReconciler) ensureVAPWatch(ctx context.Context) (bool, error) {
+	available, err := r.isVAPAvailable(ctx)
+	if err != nil || !available {
+		return false, err
+	}
+
+	log := ctrllog.FromContext(ctx)
+	r.watchesMu.Lock()
+	defer r.watchesMu.Unlock()
+	if !r.vapWatched {
+		// Registered lazily, like the monitoring watches: on clusters that do not serve the API, a watch
+		// registered at startup would never sync.
+		if err := r.watchSingletonByName(ctx, &admissionv1.ValidatingAdmissionPolicy{}, utils.EnoexecVAPName); err != nil {
+			return false, fmt.Errorf("unable to watch ValidatingAdmissionPolicy objects: %w", err)
+		}
+		r.vapWatched = true
+		log.Info("Started watching the ValidatingAdmissionPolicy objects")
+	}
+	if !r.vapBindingWatched {
+		if err := r.watchSingletonByName(ctx, &admissionv1.ValidatingAdmissionPolicyBinding{}, utils.EnoexecVAPName); err != nil {
+			return false, fmt.Errorf("unable to watch ValidatingAdmissionPolicyBinding objects: %w", err)
+		}
+		r.vapBindingWatched = true
+		log.Info("Started watching the ValidatingAdmissionPolicyBinding objects")
+	}
+	return true, nil
+}
+
+// monitoringWatchSyncTimeout bounds the time watchSource waits for a newly registered watch to sync.
 // It is a variable so that tests can shorten it.
 var monitoringWatchSyncTimeout = 10 * time.Second
 
-// watchOwned registers, on the running controller, an ownership watch on the given object type.
-// watchOwned waits for the sync (bounded by monitoringWatchSyncTimeout), so that a watch that
-// cannot start is reported as an error and retried by the caller, instead of being considered
-// registered. On timeout, the watch is stopped.
-func (r *ClusterPodPlacementConfigReconciler) watchOwned(ctx context.Context, obj client.Object) error {
+// watchSource registers src on the running controller and waits for its sync (bounded by
+// monitoringWatchSyncTimeout), so that a watch that cannot start is reported as an error and retried by the
+// caller, instead of being considered registered. On timeout, the watch is stopped.
+func (r *ClusterPodPlacementConfigReconciler) watchSource(ctx context.Context, src source.SyncingSource) error {
 	if r.controller == nil {
 		return errors.New("the controller is not set up: SetupWithManager must be called first")
 	}
-	src := source.Kind(r.cache, obj,
-		handler.EnqueueRequestForOwner(r.Scheme, r.RESTMapper(), &multiarchv1beta1.ClusterPodPlacementConfig{},
-			handler.OnlyControllerOwner()),
-		predicate.GenerationChangedPredicate{})
 	if err := r.controller.Watch(src); err != nil {
 		return err
 	}
@@ -1303,6 +1408,44 @@ func (r *ClusterPodPlacementConfigReconciler) watchOwned(ctx context.Context, ob
 	return ctx.Err()
 }
 
+// watchOwned registers, on the running controller, an ownership watch on the given object type.
+func (r *ClusterPodPlacementConfigReconciler) watchOwned(ctx context.Context, obj client.Object) error {
+	src := source.Kind(r.cache, obj,
+		handler.EnqueueRequestForOwner(r.Scheme, r.RESTMapper(), &multiarchv1beta1.ClusterPodPlacementConfig{},
+			handler.OnlyControllerOwner()),
+		predicate.GenerationChangedPredicate{})
+	return r.watchSource(ctx, src)
+}
+
+// watchSingletonByName registers, on the running controller, a watch on the given object type that enqueues the
+// ClusterPodPlacementConfig singleton whenever the object with the given name changes. Unlike watchOwned, the
+// mapping does not depend on ownerReferences, so stripping them cannot detach the watch. Updates are delivered
+// when the generation changes (spec tampering) or the ownerReferences change (metadata-only tampering), so that
+// status/resourceVersion-only churn does not trigger a reconcile.
+func (r *ClusterPodPlacementConfigReconciler) watchSingletonByName(ctx context.Context, obj client.Object, name string) error {
+	singletonRequest := []reconcile.Request{{
+		NamespacedName: types.NamespacedName{Name: common.SingletonResourceObjectName},
+	}}
+	src := source.Kind(r.cache, obj,
+		handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
+			if o.GetName() != name {
+				return nil
+			}
+			return singletonRequest
+		}),
+		predicate.Funcs{
+			CreateFunc:  func(e event.CreateEvent) bool { return e.Object.GetName() == name },
+			DeleteFunc:  func(e event.DeleteEvent) bool { return e.Object.GetName() == name },
+			GenericFunc: func(e event.GenericEvent) bool { return e.Object.GetName() == name },
+			UpdateFunc: func(e event.UpdateEvent) bool {
+				return e.ObjectNew.GetName() == name &&
+					(e.ObjectNew.GetGeneration() != e.ObjectOld.GetGeneration() ||
+						!reflect.DeepEqual(e.ObjectOld.GetOwnerReferences(), e.ObjectNew.GetOwnerReferences()))
+			},
+		})
+	return r.watchSource(ctx, src)
+}
+
 // ensureMonitoring reports whether the monitoring APIs are available and, when they are, ensures that the ownership
 // watches on the monitoring resources are registered. It returns true only when both are true, so that callers create the monitoring objects only when
 // they are watched.
@@ -1313,8 +1456,8 @@ func (r *ClusterPodPlacementConfigReconciler) ensureMonitoring(ctx context.Conte
 	}
 
 	log := ctrllog.FromContext(ctx)
-	r.monitoringWatchesMu.Lock()
-	defer r.monitoringWatchesMu.Unlock()
+	r.watchesMu.Lock()
+	defer r.watchesMu.Unlock()
 	if !r.serviceMonitorsWatched {
 		if err := r.watchOwned(ctx, &monitoringv1.ServiceMonitor{}); err != nil {
 			return false, fmt.Errorf("unable to watch ServiceMonitor objects: %w", err)

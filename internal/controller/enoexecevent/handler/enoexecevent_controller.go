@@ -54,7 +54,12 @@ func NewReconciler(client client.Client, clientSet *kubernetes.Clientset, scheme
 	}
 }
 
-//+kubebuilder:rbac:groups=multiarch.openshift.io,resources=enoexecevents,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups=multiarch.openshift.io,resources=enoexecevents,verbs=get;list;watch;update;patch;delete
+
+// Kubernetes RBAC escalation prevention requires the manager SA to hold this verb because
+// it mints the enoexec-event-daemon Role, which grants create on enoexecevents. The
+// manager itself never creates ENoExecEvents (the daemon does).
+//+kubebuilder:rbac:groups=multiarch.openshift.io,resources=enoexecevents,verbs=create
 //+kubebuilder:rbac:groups=multiarch.openshift.io,resources=enoexecevents/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=multiarch.openshift.io,resources=enoexecevents/finalizers,verbs=update
 //+kubebuilder:rbac:groups="",resources=pods,verbs=get;list;update

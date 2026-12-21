@@ -19,6 +19,7 @@ package operator
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -70,15 +71,22 @@ import (
 // http://onsi.github.io/ginkgo/ to learn more about Ginkgo.
 
 var (
-	cfg        *rest.Config
-	k8sClient  client.Client
-	stopMgr    context.CancelFunc
-	mgrStopped chan struct{}
-	testEnv    *envtest.Environment
-	ctx        context.Context
-	suiteLog   = ctrl.Log.WithName("setup")
+	cfg       *rest.Config
+	k8sClient client.Client
+	// enoexecDaemonClient impersonates the enoexec-event-daemon service account, the only identity the
+	// ENoExecEvent ValidatingAdmissionPolicy allows to create ENoExecEvents.
+	enoexecDaemonClient client.Client
+	stopMgr             context.CancelFunc
+	mgrStopped          chan struct{}
+	testEnv             *envtest.Environment
+	ctx                 context.Context
+	suiteLog            = ctrl.Log.WithName("setup")
 	// simulateMonitoringCheckFailure makes the monitoring availability check of the reconciler fail while set.
 	simulateMonitoringCheckFailure atomic.Bool
+	// simulateVAPUnavailable makes the ValidatingAdmissionPolicy availability check report the API as absent while set.
+	simulateVAPUnavailable atomic.Bool
+	// simulateVAPCheckError makes the same check fail with a discovery error while set.
+	simulateVAPCheckError atomic.Bool
 )
 
 func init() {
@@ -124,6 +132,18 @@ var _ = SynchronizedBeforeSuite(func() []byte {
 	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme.Scheme})
 	Expect(err).NotTo(HaveOccurred())
 	Expect(k8sClient).NotTo(BeNil())
+
+	// The ENoExecEvent ValidatingAdmissionPolicy only lets the enoexec-event-daemon service account create
+	// ENoExecEvents, so specs that create them impersonate that identity. The system:masters group keeps the
+	// impersonated client authorized independently of the RBAC the operator mints.
+	daemonCfg := rest.CopyConfig(cfg)
+	daemonCfg.Impersonate = rest.ImpersonationConfig{
+		UserName: fmt.Sprintf("system:serviceaccount:%s:%s", utils.Namespace(), utils.EnoexecDaemonSet),
+		Groups:   []string{"system:masters"},
+	}
+	enoexecDaemonClient, err = client.New(daemonCfg, client.Options{Scheme: scheme.Scheme})
+	Expect(err).NotTo(HaveOccurred())
+	Expect(enoexecDaemonClient).NotTo(BeNil())
 })
 
 var _ = SynchronizedAfterSuite(func() {}, func() {
@@ -247,6 +267,17 @@ func runManager() {
 			return false, errors.NewServiceUnavailable("simulated monitoring availability check failure")
 		}
 		return defaultMonitoringAvailableFunc(ctx, r)
+	}
+	// Same pattern for the ValidatingAdmissionPolicy API availability check.
+	defaultVAPAvailableFunc := vapAvailableFunc
+	vapAvailableFunc = func(ctx context.Context, r *ClusterPodPlacementConfigReconciler) (bool, error) {
+		if simulateVAPUnavailable.Load() {
+			return false, nil
+		}
+		if simulateVAPCheckError.Load() {
+			return false, errors.NewServiceUnavailable("simulated ValidatingAdmissionPolicy availability check failure")
+		}
+		return defaultVAPAvailableFunc(ctx, r)
 	}
 	ctrlref, err := events.GetControllerReferenceForCurrentPod(context.TODO(), clientset, utils.Namespace(), nil)
 	if err != nil {
