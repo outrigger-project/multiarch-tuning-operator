@@ -8,18 +8,17 @@ import (
 
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/registry/api/errcode"
-	"github.com/gorilla/handlers"
 )
 
-// tagsDispatcher constructs the tags handler api endpoint.
-func tagsDispatcher(ctx *Context, r *http.Request) http.Handler {
-	tagsHandler := &tagsHandler{
-		Context: ctx,
+// tagsDispatcher handles requests for lists of tags under a repository name.
+func tagsDispatcher(ctx *Context, r *http.Request, w http.ResponseWriter) {
+	if r.Method != http.MethodGet {
+		writeMethodNotAllowed(w, r, allowGet)
+		return
 	}
 
-	return handlers.MethodHandler{
-		http.MethodGet: http.HandlerFunc(tagsHandler.GetTags),
-	}
+	th := tagsHandler{Context: ctx}
+	th.GetTags(w, r)
 }
 
 // tagsHandler handles requests for lists of tags under a repository name.

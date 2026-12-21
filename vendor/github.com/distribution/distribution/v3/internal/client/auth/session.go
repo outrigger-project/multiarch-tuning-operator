@@ -122,9 +122,9 @@ type clock interface {
 }
 
 type tokenHandler struct {
-	creds     CredentialStore
-	transport http.RoundTripper
-	clock     clock
+	creds  CredentialStore
+	client *http.Client
+	clock  clock
 
 	offlineAccess bool
 	forceOAuth    bool
@@ -227,7 +227,7 @@ func NewTokenHandler(transport http.RoundTripper, creds CredentialStore, scope s
 // options structure.
 func NewTokenHandlerWithOptions(options TokenHandlerOptions) AuthenticationHandler {
 	handler := &tokenHandler{
-		transport:     options.Transport,
+		client:        NewHTTPClient(options.Transport),
 		creds:         options.Credentials,
 		offlineAccess: options.OfflineAccess,
 		forceOAuth:    options.ForceOAuth,
@@ -240,11 +240,25 @@ func NewTokenHandlerWithOptions(options TokenHandlerOptions) AuthenticationHandl
 	return handler
 }
 
-func (th *tokenHandler) client() *http.Client {
+// NewHTTPClient returns a client for challenge discovery and token requests.
+// Redirects stay on the origin of the initial request.
+func NewHTTPClient(transport http.RoundTripper) *http.Client {
 	return &http.Client{
-		Transport: th.transport,
-		Timeout:   15 * time.Second,
+		Transport:     transport,
+		Timeout:       15 * time.Second,
+		CheckRedirect: checkAuthRedirect,
 	}
+}
+
+func checkAuthRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	target := challenge.CanonicalOrigin(req.URL)
+	if req.URL.User != nil || target == "" || target != challenge.CanonicalOrigin(via[0].URL) {
+		return errors.New("refusing authentication redirect outside the initial origin or with userinfo")
+	}
+	return nil
 }
 
 func (th *tokenHandler) Scheme() string {
@@ -350,7 +364,7 @@ func (th *tokenHandler) fetchTokenWithOAuth(ctx context.Context, realm *url.URL,
 		return "", time.Time{}, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := th.client().Do(req)
+	resp, err := th.client.Do(req)
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -432,7 +446,7 @@ func (th *tokenHandler) fetchTokenWithBasicAuth(ctx context.Context, realm *url.
 
 	req.URL.RawQuery = reqParams.Encode()
 
-	resp, err := th.client().Do(req)
+	resp, err := th.client.Do(req)
 	if err != nil {
 		return "", time.Time{}, err
 	}

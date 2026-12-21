@@ -1,4 +1,4 @@
-ARG BUILD_IMAGE=registry.access.redhat.com/ubi9/go-toolset:1.26.10
+ARG BUILD_IMAGE=registry.access.redhat.com/ubi9/go-toolset:1.27.4
 ARG RUNTIME_IMAGE=registry.access.redhat.com/ubi9/ubi-micro:latest
 ARG RUNTIME_TOOLS_IMAGE=registry.access.redhat.com/ubi9/ubi:latest
 FROM ${BUILD_IMAGE} as builder

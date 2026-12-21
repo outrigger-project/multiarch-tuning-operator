@@ -141,6 +141,11 @@ func rewriteModuleImports(
 	if err != nil {
 		return nil, err
 	}
+	rootDir, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rootDir.Close() }()
 	var changed []string
 	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -164,9 +169,13 @@ func rewriteModuleImports(
 		if filepath.Ext(path) != ".go" || entry.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
-		data, err := os.ReadFile(
-			path,
-		) // #nosec G304 -- WalkDir supplies a repository-local path; symlinks are excluded above.
+		relative, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		data, err := rootDir.ReadFile(
+			relative,
+		) // #nosec G304 -- root-scoped read of a repository-local path; symlinks are excluded above.
 		if err != nil {
 			return err
 		}
@@ -192,18 +201,14 @@ func rewriteModuleImports(
 			replacement := strconv.Quote(newPath + strings.TrimPrefix(importPath, oldPath))
 			data = append(data[:start], append([]byte(replacement), data[end:]...)...)
 		}
-		original, err := os.ReadFile(
-			path,
-		) // #nosec G304 -- same repository-local, non-symlink source file read above.
+		original, err := rootDir.ReadFile(
+			relative,
+		) // #nosec G304 -- same root-scoped, non-symlink source file read above.
 		if err != nil {
 			return err
 		}
 		if string(data) == string(original) {
 			return nil
-		}
-		relative, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
 		}
 		if err := transaction.WriteSource(checkpoint, relative, data); err != nil {
 			return err
