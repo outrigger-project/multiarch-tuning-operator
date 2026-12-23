@@ -46,12 +46,15 @@ fi
 
 if [ "${TEST_LABEL}" == "e2e" ]; then
   export NAMESPACE="openshift-multiarch-tuning-operator"
+  TEST_PATHS=${TEST_PATHS:-"./pkg/e2e/..."}
+else
+  TEST_PATHS=${TEST_PATHS:-"./..."}
 fi
 
 # Print the command we are going to run as Make would.
-echo "${GINKGO} ${GINKGO_ARGS} ${GINKGO_EXTRA_ARGS} ./..."
+echo "${GINKGO} ${GINKGO_ARGS} ${GINKGO_EXTRA_ARGS} ${TEST_PATHS}"
 # shellcheck disable=SC2086
-${GINKGO} ${GINKGO_ARGS} ${GINKGO_EXTRA_ARGS} ./...
+${GINKGO} ${GINKGO_ARGS} ${GINKGO_EXTRA_ARGS} ${TEST_PATHS}
 # Capture the test result to exit on error after coverage.
 TEST_RESULT=$?
 
